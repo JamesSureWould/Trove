@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import io
 import ipaddress
 import re
@@ -30,6 +29,8 @@ ALLOWED_BABEPEDIA_HOSTS: frozenset[str] = frozenset(
 )
 MAX_HTML_BYTES = 5 * 1024 * 1024
 MAX_AVATAR_BYTES = 10 * 1024 * 1024
+MAX_GALLERY_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_GALLERY_IMAGES_PER_IMPORT = 60
 MAX_REDIRECTS = 4
 IMPERSONATE_PROFILES: Tuple[str, ...] = ("chrome", "safari")
 
@@ -46,7 +47,7 @@ REQUEST_HEADERS = {
     "Sec-Fetch-Site": "none",
 }
 
-# Canonical key normalization for Babepedia personal info & physical stat labels
+# Canonical key normalization for Babepedia personal info, career & physical stat labels
 STAT_LABEL_MAP: Dict[str, str] = {
     "born": "birthdate",
     "birthday": "birthdate",
@@ -59,14 +60,20 @@ STAT_LABEL_MAP: Dict[str, str] = {
     "country": "nationality",
     "ethnicity": "ethnicity",
     "profession": "profession",
+    "professions": "profession",
     "occupation": "profession",
+    "occupations": "profession",
     "years active": "years_active",
     "active": "years_active",
     "career status": "career_status",
     "status": "career_status",
+    "sexuality": "sexuality",
+    "sexual orientation": "sexuality",
     "hair color": "hair_color",
+    "hair colour": "hair_color",
     "hair": "hair_color",
     "eye color": "eye_color",
+    "eye colour": "eye_color",
     "eyes": "eye_color",
     "height": "height",
     "weight": "weight",
@@ -83,6 +90,9 @@ STAT_LABEL_MAP: Dict[str, str] = {
     "piercings": "piercings",
     "shoe size": "shoe_size",
     "astrological sign": "astrological_sign",
+    "zodiac sign": "astrological_sign",
+    "solo": "performances",
+    "performances": "performances",
 }
 
 IGNORED_STAT_KEYS: frozenset[str] = frozenset(
@@ -121,6 +131,7 @@ class BabepediaPreviewData:
     aliases: List[str] = field(default_factory=list)
     metadata_json: Dict[str, str] = field(default_factory=dict)
     social_links: List[ExtractedSocialLink] = field(default_factory=list)
+    gallery_images: List[str] = field(default_factory=list)
 
 
 def _is_babepedia_host(hostname: str, allow_subdomains: bool = False) -> bool:
@@ -508,15 +519,66 @@ def _clean_text(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _clone_fragment(container: Tag) -> Tag:
+    """Create an isolated copy of a BeautifulSoup Tag without mutating the parent DOM."""
+    frag = BeautifulSoup(str(container), "html.parser")
+    return frag.find(container.name) or frag
+
+
+def _clean_stat_value(canonical_key: str, raw_val: str, container: Optional[Tag] = None) -> str:
+    """Normalize Babepedia stat values by removing UI buttons, conversion links, and flag noise."""
+    val = _clean_text(raw_val).lstrip(":-–— ").strip()
+    # Remove trailing Babepedia UI toggle text (e.g., "show conversions", "edit")
+    val = re.sub(
+        r"\s*\b(show\s+conversions|hide\s+conversions|convert|edit|report)\b\s*$",
+        "",
+        val,
+        flags=re.I,
+    ).strip()
+    val = re.sub(r"\s*\(\s*edit\s*\)\s*$", "", val, flags=re.I).strip()
+
+    if canonical_key == "birthplace":
+        # Remove rank suffixes like "(#249)"
+        val = re.sub(r"\s*\(#\d+\)\s*", " ", val).strip()
+        val = re.sub(r"\s+,", ",", val)
+
+    if canonical_key == "nationality":
+        # Handle flag image + "(American)" -> "American" or flag img alt/title fallback
+        paren_only = re.fullmatch(r"\(([^()]{2,48})\)", val)
+        if paren_only:
+            val = paren_only.group(1).strip()
+        elif not val and container is not None:
+            flag_img = container.find("img")
+            if flag_img:
+                alt = _clean_text(
+                    str(flag_img.get("alt") or flag_img.get("title") or "")
+                )
+                if alt:
+                    val = alt
+
+    # Fix spacing before punctuation produced by get_text(" ")
+    val = re.sub(r"\s+([,.;:])", r"\1", val)
+    val = re.sub(r"\(\s+", "(", val)
+    val = re.sub(r"\s+\)", ")", val)
+    return _clean_text(val)
+
+
 def _extract_value_without_label(container: Tag, label_el: Tag) -> str:
     """Safely extract text from a stat item excluding its label element and UI buttons."""
-    clone = copy.copy(container)
-    # Remove any matching label tags & edit buttons from the cloned node
-    cloned_label = clone.find(label_el.name, attrs=label_el.attrs)
-    if cloned_label is not None:
-        cloned_label.decompose()
-    for unwanted in clone.select("script, style, button, .edit, .editlink"):
+    clone = _clone_fragment(container)
+    label_target_text = _clean_text(label_el.get_text(" "))
+    for candidate in clone.find_all(label_el.name):
+        if _clean_text(candidate.get_text(" ")) == label_target_text:
+            candidate.decompose()
+            break
+    for unwanted in clone.select(
+        "script, style, button, .edit, .editlink, .conv, .conversion, .conversions"
+    ):
         unwanted.decompose()
+    for link in clone.find_all("a"):
+        link_text = _clean_text(link.get_text(" ")).lower()
+        if link_text in ("show conversions", "hide conversions", "edit", "convert"):
+            link.decompose()
     return _clean_text(clone.get_text(" ")).lstrip(":-–— ").strip()
 
 
@@ -544,7 +606,7 @@ def _parse_aliases(soup: BeautifulSoup, primary_name: str) -> List[str]:
         )
         add_candidate(text)
 
-    for li in soup.select("#biolist li, #personalinfo li, .info-list li"):
+    for li in soup.select("#biolist li, #personalinfo li, #biography li, .info-list li"):
         label_el = li.select_one(".label, span.label, strong, b")
         if label_el and re.search(
             r"alias|aka|also known", label_el.get_text(" "), re.I
@@ -556,46 +618,200 @@ def _parse_aliases(soup: BeautifulSoup, primary_name: str) -> List[str]:
 
 
 def _parse_metadata_stats(soup: BeautifulSoup) -> Dict[str, str]:
-    """Extract Babepedia personal info, career, and physical stats with canonical keys."""
+    """Extract Babepedia Personal, Body, Performances, and Extra stats across all layout revisions."""
     stats: Dict[str, str] = {}
 
-    def record_stat(raw_key: str, raw_val: str) -> None:
+    def record_stat(
+        raw_key: str,
+        raw_val: str,
+        container: Optional[Tag] = None,
+        *,
+        require_known: bool = False,
+    ) -> None:
         cleaned_key = _clean_text(raw_key).rstrip(":").strip()
-        cleaned_val = _clean_text(raw_val).strip()
-        if not cleaned_key or not cleaned_val:
+        if not cleaned_key or len(cleaned_key) > 48:
             return
         lower_key = cleaned_key.lower()
-        if (
-            lower_key in IGNORED_STAT_KEYS
-            or cleaned_val.lower() in ("unknown", "n/a", "none", "-")
-            or len(cleaned_key) > 48
-            or len(cleaned_val) > 180
-        ):
+        if lower_key in IGNORED_STAT_KEYS:
+            return
+        if require_known and lower_key not in STAT_LABEL_MAP:
             return
 
         canonical_key = STAT_LABEL_MAP.get(
             lower_key, re.sub(r"[^a-z0-9]+", "_", lower_key).strip("_")
         )
-        if canonical_key and canonical_key not in stats:
-            stats[canonical_key] = cleaned_val
+        if not canonical_key or canonical_key in stats:
+            return
 
-    for li in soup.select("#biolist li, #personalinfo li, .biolist li, .info-list li"):
-        label_el = li.select_one(".label, span.label, strong, b")
+        cleaned_val = _clean_stat_value(canonical_key, raw_val, container)
+        if (
+            not cleaned_val
+            or cleaned_val.lower() in ("unknown", "n/a", "none", "-")
+            or len(cleaned_val) > 220
+        ):
+            return
+
+        stats[canonical_key] = cleaned_val
+
+    def parse_br_lines(el: Tag, *, require_known: bool = False) -> bool:
+        if not el.find("br"):
+            return False
+        clone = _clone_fragment(el)
+        for unwanted in clone.select(
+            "script, style, button, .edit, .editlink, .conv, .conversion, .conversions"
+        ):
+            unwanted.decompose()
+        for link in clone.find_all("a"):
+            if _clean_text(link.get_text(" ")).lower() in (
+                "show conversions",
+                "hide conversions",
+                "edit",
+                "convert",
+            ):
+                link.decompose()
+        for br in clone.find_all("br"):
+            br.replace_with("\n")
+        found_any = False
+        for line in clone.get_text(" ").splitlines():
+            cleaned_line = _clean_text(line)
+            if ":" not in cleaned_line or len(cleaned_line) > 280:
+                continue
+            k, v = cleaned_line.split(":", 1)
+            before_count = len(stats)
+            record_stat(k, v, container=el, require_known=require_known)
+            if len(stats) > before_count:
+                found_any = True
+        return found_any
+
+    def parse_row_element(el: Tag, *, require_known: bool = False) -> None:
+        if el.find("br") and len(el.find_all("br")) >= 1:
+            if parse_br_lines(el, require_known=require_known):
+                return
+
+        full_preview = _clean_text(el.get_text(" "))
+        label_el = el.select_one(".label, span.label, span.key, dt")
+        if label_el is None:
+            candidate_bold = el.select_one("strong, b")
+            if candidate_bold is not None:
+                cand_text = _clean_text(candidate_bold.get_text(" "))
+                cand_clean = cand_text.rstrip(":").strip().lower()
+                if cand_text and (
+                    cand_text.endswith(":")
+                    or cand_clean in STAT_LABEL_MAP
+                    or full_preview.lower().startswith(f"{cand_clean}:")
+                ):
+                    label_el = candidate_bold
+
         if label_el is not None:
             label_text = _clean_text(label_el.get_text(" "))
-            val_text = _extract_value_without_label(li, label_el)
-            record_stat(label_text, val_text)
-        else:
-            raw = _clean_text(li.get_text(" "))
-            if ":" in raw:
-                k, v = raw.split(":", 1)
-                record_stat(k, v)
+            if label_text:
+                val_text = _extract_value_without_label(el, label_el)
+                record_stat(
+                    label_text,
+                    val_text,
+                    container=el,
+                    require_known=require_known,
+                )
+                return
 
-    # Also inspect table-based infobox rows if present
-    for tr in soup.select("#personalinfo tr, #biolist tr, table.infobox tr"):
+        clone = _clone_fragment(el)
+        for unwanted in clone.select(
+            "script, style, button, .edit, .editlink, .conv, .conversion, .conversions"
+        ):
+            unwanted.decompose()
+        for link in clone.find_all("a"):
+            if _clean_text(link.get_text(" ")).lower() in (
+                "show conversions",
+                "hide conversions",
+                "edit",
+                "convert",
+            ):
+                link.decompose()
+
+        raw = _clean_text(clone.get_text(" "))
+        if ":" in raw and len(raw) <= 280:
+            k, v = raw.split(":", 1)
+            record_stat(k, v, container=el, require_known=require_known)
+
+    # 1. Explicit Babepedia info/biography containers (legacy + current layouts)
+    container_selectors = (
+        "#biolist li",
+        "#personalinfo li",
+        "#biography li",
+        "#info li",
+        ".biolist li",
+        ".info-list li",
+        ".bio-list li",
+        ".biography li",
+        ".info-grid > div",
+        "#personalinfo p",
+        "#biography p",
+        "#info p",
+        "ul.info li",
+    )
+    for el in soup.select(", ".join(container_selectors)):
+        if isinstance(el, Tag):
+            parse_row_element(el, require_known=False)
+
+    # 2. Definition lists (<dl><dt>Label</dt><dd>Value</dd></dl>)
+    for dl in soup.select("dl"):
+        dts = dl.find_all("dt", recursive=False)
+        dds = dl.find_all("dd", recursive=False)
+        for dt, dd in zip(dts, dds):
+            record_stat(dt.get_text(" "), dd.get_text(" "), container=dd)
+
+    # 3. Section headings matching Babepedia's Biography sidebar ("Personal", "Body", "Performances", "Extra")
+    stat_heading_re = re.compile(
+        r"^(personal|body|physical|measurements|performances|extra|biography|stats)\b",
+        flags=re.I,
+    )
+    for heading in soup.select("h2, h3, h4, h5, .heading, .section-title, .subheader"):
+        heading_text = _clean_text(heading.get_text(" "))
+        if not stat_heading_re.search(heading_text):
+            continue
+        for sibling in heading.next_siblings:
+            if not isinstance(sibling, Tag):
+                continue
+            if sibling.name in ("h1", "h2", "h3", "h4", "h5", "hr"):
+                break
+            if sibling.name in ("ul", "ol"):
+                for li in sibling.find_all("li", recursive=False):
+                    parse_row_element(li, require_known=False)
+            elif sibling.name in ("p", "li"):
+                parse_row_element(sibling, require_known=False)
+            elif sibling.name == "div":
+                nested_items = sibling.find_all(["li", "p", "div"], recursive=True)
+                leaf_items = [
+                    node
+                    for node in nested_items
+                    if not node.find(["li", "p", "ul", "ol"])
+                ]
+                if leaf_items:
+                    for item in leaf_items:
+                        parse_row_element(item, require_known=False)
+                else:
+                    parse_row_element(sibling, require_known=False)
+
+    # 4. Table-based infobox rows if present
+    for tr in soup.select("#personalinfo tr, #biolist tr, #biography tr, table.infobox tr"):
         cells = tr.find_all(["th", "td"])
         if len(cells) >= 2:
-            record_stat(cells[0].get_text(" "), cells[1].get_text(" "))
+            record_stat(cells[0].get_text(" "), cells[1].get_text(" "), container=cells[1])
+
+    # 5. Universal known-label fallback scan across all compact <li>, <p>, and leaf <div> elements
+    # Guarantees extraction even if Babepedia changes all container IDs/classes.
+    for el in soup.find_all(["li", "p", "div"]):
+        if not isinstance(el, Tag):
+            continue
+        if el.name == "div" and el.find(["div", "ul", "ol", "table", "p"]):
+            continue
+        if el.find("br"):
+            parse_br_lines(el, require_known=True)
+            continue
+        raw_preview = el.get_text(" ", strip=True)
+        if ":" not in raw_preview or len(raw_preview) > 280:
+            continue
+        parse_row_element(el, require_known=True)
 
     return stats
 
@@ -739,6 +955,135 @@ def _parse_social_links(soup: BeautifulSoup, page_url: str) -> List[ExtractedSoc
     return links
 
 
+_GALLERY_IMAGE_EXT_RE = re.compile(r"\.(?:jpe?g|png|webp)(?:\?|$)", flags=re.I)
+_NON_GALLERY_PATH_RE = re.compile(
+    r"(?:/flags?/|/icons?/|/static/|/assets/|logo|banner|sprite|favicon|placeholder|rating|star|social|button|avatar-default|gravatar)",
+    flags=re.I,
+)
+
+
+def _is_valid_babepedia_photo_url(raw_url: str, page_url: str) -> Optional[str]:
+    if not raw_url or not isinstance(raw_url, str):
+        return None
+    cleaned = raw_url.strip()
+    if not cleaned or cleaned.startswith("data:"):
+        return None
+    absolute = urljoin(page_url, cleaned)
+    parsed = urlparse(absolute)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    if not _is_babepedia_host(parsed.hostname, allow_subdomains=True):
+        return None
+    if not _GALLERY_IMAGE_EXT_RE.search(parsed.path):
+        return None
+    if _NON_GALLERY_PATH_RE.search(parsed.path):
+        return None
+    return absolute
+
+
+def _upgrade_thumb_url(url: str) -> str:
+    """Convert common Babepedia thumbnail URLs into full-resolution paths when possible."""
+    upgraded = re.sub(r"/thumbs?/", "/", url, flags=re.I)
+    upgraded = re.sub(r"_thumb(?=\.[a-z0-9]+(?:\?|$))", "", upgraded, flags=re.I)
+    return upgraded
+
+
+def _parse_gallery_images(
+    soup: BeautifulSoup,
+    page_url: str,
+    avatar_url: Optional[str] = None,
+) -> List[str]:
+    """Extract full-resolution profile gallery & user-uploaded photo URLs from Babepedia HTML."""
+    results: List[str] = []
+    seen: set[str] = set()
+
+    def add_url(raw: Optional[str], *, upgrade_thumb: bool = False) -> None:
+        if not raw:
+            return
+        valid = _is_valid_babepedia_photo_url(raw, page_url)
+        if not valid:
+            return
+        if upgrade_thumb:
+            valid = _upgrade_thumb_url(valid)
+        norm = valid.lower()
+        if norm in seen:
+            return
+        seen.add(norm)
+        results.append(valid)
+
+    # 1. Explicit gallery containers and anchors inside them
+    gallery_selectors = (
+        "#gallery a[href]",
+        ".gallery a[href]",
+        "#useruploads a[href]",
+        ".useruploads a[href]",
+        "#photos a[href]",
+        ".photos a[href]",
+        ".thumbs a[href]",
+        ".thumb a[href]",
+        ".thumbnail a[href]",
+        "#profimg a[href]",
+        "a.img[href]",
+        "a[rel~='lightbox'][href]",
+        "a[data-fancybox][href]",
+        "a[href*='/user-uploads/']",
+        "a[href*='/pics/']",
+        "a[href*='/galleries/']",
+    )
+    for anchor in soup.select(", ".join(gallery_selectors)):
+        href = anchor.get("href") or anchor.get("data-full") or anchor.get("data-src")
+        add_url(str(href) if href else None, upgrade_thumb=False)
+
+    # 2. Sections headed by "<Name> Photos", "Uploaded By Our Users", or "Gallery"
+    photo_heading_re = re.compile(
+        r"(photos|uploaded\s+by\s+our\s+users|gallery|pictures)",
+        flags=re.I,
+    )
+    for heading in soup.select("h2, h3, h4, .heading, .section-title"):
+        if not photo_heading_re.search(_clean_text(heading.get_text(" "))):
+            continue
+        for sibling in heading.next_siblings:
+            if not isinstance(sibling, Tag):
+                continue
+            if sibling.name in ("h1", "h2", "h3", "hr"):
+                break
+            for anchor in sibling.find_all("a", href=True):
+                add_url(str(anchor.get("href")), upgrade_thumb=False)
+            for img in sibling.find_all("img"):
+                # Prefer wrapping anchor href if present
+                parent_a = img.find_parent("a", href=True)
+                if parent_a and _is_valid_babepedia_photo_url(
+                    str(parent_a.get("href")), page_url
+                ):
+                    add_url(str(parent_a.get("href")), upgrade_thumb=False)
+                else:
+                    raw_src = (
+                        img.get("data-full")
+                        or img.get("data-original")
+                        or img.get("data-src")
+                        or img.get("src")
+                    )
+                    add_url(str(raw_src) if raw_src else None, upgrade_thumb=True)
+
+    # 3. Fallback: <img> inside gallery containers if no wrapping <a> was found
+    for img in soup.select(
+        "#gallery img, .gallery img, #useruploads img, .useruploads img, #photos img, .photos img, .thumbs img"
+    ):
+        raw_src = (
+            img.get("data-full")
+            or img.get("data-original")
+            or img.get("data-src")
+            or img.get("src")
+        )
+        add_url(str(raw_src) if raw_src else None, upgrade_thumb=True)
+
+    # 4. Also include the main profile photo if it is a full image and not already listed
+    if avatar_url and not results:
+        add_url(avatar_url, upgrade_thumb=True)
+
+    return results[:MAX_GALLERY_IMAGES_PER_IMPORT]
+
+
 def parse_babepedia_html(html: str, page_url: str) -> BabepediaPreviewData:
     """Parse Babepedia HTML document into structured performer preview data."""
     try:
@@ -762,6 +1107,7 @@ def parse_babepedia_html(html: str, page_url: str) -> BabepediaPreviewData:
     bio = _parse_bio(soup)
     avatar_url = _parse_avatar_url(soup, page_url)
     social_links = _parse_social_links(soup, page_url)
+    gallery_images = _parse_gallery_images(soup, page_url, avatar_url)
 
     return BabepediaPreviewData(
         babepedia_url=page_url,
@@ -771,6 +1117,7 @@ def parse_babepedia_html(html: str, page_url: str) -> BabepediaPreviewData:
         aliases=aliases,
         metadata_json=metadata_json,
         social_links=social_links,
+        gallery_images=gallery_images,
     )
 
 
@@ -817,3 +1164,181 @@ async def download_babepedia_avatar(
 
     await asyncio.to_thread(_save_webp_avatar, raw_bytes, dest_path)
     return rel_path.as_posix()
+
+
+def _write_gallery_image_and_thumb(
+    raw_bytes: bytes,
+    dest_path: Path,
+    thumbs_dir: Path,
+    sha256: str,
+) -> Tuple[int, int, Optional[str], Optional[str]]:
+    """Validate image bytes, write original to /media/<Performer>/Gallery/, and create WebP thumbnail."""
+    import imagehash
+
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        img.load()
+        normalized = ImageOps.exif_transpose(img)
+        width, height = normalized.size
+        phash_val = str(imagehash.phash(normalized))
+
+        thumb_name = f"{sha256[:24]}.webp"
+        thumb_dest = (thumbs_dir / thumb_name).resolve()
+        if thumb_dest.is_relative_to(thumbs_dir.resolve()):
+            thumb_dest.parent.mkdir(parents=True, exist_ok=True)
+            thumb_copy = normalized.convert("RGB")
+            thumb_copy.thumbnail((640, 960), Image.Resampling.LANCZOS)
+            thumb_copy.save(thumb_dest, format="WEBP", quality=82, method=4)
+        else:
+            thumb_name = None
+
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    dest_path.write_bytes(raw_bytes)
+    return width, height, phash_val, thumb_name
+
+
+async def import_babepedia_gallery_images(
+    db,
+    performer,
+    image_urls: List[str],
+    referer_url: Optional[str] = None,
+) -> int:
+    """Download Babepedia profile gallery images into /media/<Performer>/Gallery/ and index in SQLite."""
+    import hashlib
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload
+
+    from app.models import MediaItem, MediaProvenance, MediaTypeEnum, PlatformEnum
+    from app.services.ingest import choose_final_destination
+    from app.services.scanner import _get_or_create_tag
+
+    if not image_urls:
+        return 0
+
+    settings = get_settings()
+    sem = asyncio.Semaphore(4)
+
+    async def _download_one(url: str) -> Optional[Tuple[str, bytes, str]]:
+        async with sem:
+            try:
+                raw_bytes, final_url = await _safe_fetch_bytes(
+                    url,
+                    max_bytes=MAX_GALLERY_IMAGE_BYTES,
+                    allow_subdomains=True,
+                    referer=referer_url,
+                )
+                return url, raw_bytes, final_url
+            except BabepediaScraperError:
+                return None
+            except Exception:
+                return None
+
+    downloaded = await asyncio.gather(
+        *(_download_one(u) for u in image_urls[:MAX_GALLERY_IMAGES_PER_IMPORT])
+    )
+
+    tag_platform = await _get_or_create_tag(db, "platform:other")
+    tag_babepedia = await _get_or_create_tag(db, "source:babepedia")
+
+    existing_hashes: set[str] = set(
+        (
+            await db.execute(
+                select(MediaItem.sha256).where(
+                    MediaItem.performer_id == performer.id,
+                    MediaItem.is_trashed.is_(False),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    imported_count = 0
+    for idx, entry in enumerate(downloaded, start=1):
+        if entry is None:
+            continue
+        orig_url, raw_bytes, final_url = entry
+        if len(raw_bytes) < 1024:
+            continue
+
+        sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        if sha256 in existing_hashes:
+            existing_item = await db.scalar(
+                select(MediaItem)
+                .options(selectinload(MediaItem.provenance))
+                .where(
+                    MediaItem.performer_id == performer.id,
+                    MediaItem.sha256 == sha256,
+                )
+            )
+            if existing_item is not None and all(
+                p.source_url.rstrip("/").lower() != final_url.rstrip("/").lower()
+                for p in existing_item.provenance
+            ):
+                db.add(
+                    MediaProvenance(
+                        media_item_id=existing_item.id,
+                        platform=PlatformEnum.OTHER.value,
+                        source_url=final_url,
+                        post_title="Babepedia Gallery",
+                    )
+                )
+            continue
+
+        parsed_path = urlparse(final_url).path
+        raw_name = unquote(Path(parsed_path).name)
+        if not raw_name or "." not in raw_name:
+            raw_name = f"babepedia_{idx:02d}.jpg"
+
+        dest_abs, rel_path = choose_final_destination(
+            media_root=settings.media_dir,
+            performer_name=performer.name,
+            source_folder="Gallery",
+            original_filename=raw_name,
+            sha256=sha256,
+        )
+
+        try:
+            width, height, phash_val, thumb_rel = await asyncio.to_thread(
+                _write_gallery_image_and_thumb,
+                raw_bytes,
+                dest_abs,
+                settings.thumbs_dir,
+                sha256,
+            )
+        except Exception:
+            if dest_abs.exists():
+                try:
+                    dest_abs.unlink()
+                except OSError:
+                    pass
+            continue
+
+        item = MediaItem(
+            performer_id=performer.id,
+            file_path=rel_path,
+            thumb_path=thumb_rel,
+            media_type=MediaTypeEnum.IMAGE.value,
+            primary_platform=PlatformEnum.OTHER.value,
+            width=width,
+            height=height,
+            file_size=len(raw_bytes),
+            sha256=sha256,
+            phash=phash_val,
+        )
+        item.tags.append(tag_platform)
+        item.tags.append(tag_babepedia)
+        db.add(item)
+        await db.flush()
+
+        db.add(
+            MediaProvenance(
+                media_item_id=item.id,
+                platform=PlatformEnum.OTHER.value,
+                source_url=final_url or orig_url,
+                post_title="Babepedia Gallery",
+            )
+        )
+        existing_hashes.add(sha256)
+        imported_count += 1
+
+    return imported_count

@@ -15,14 +15,20 @@ const STAT_LABEL_MAP: Record<string, string> = {
   country: 'nationality',
   ethnicity: 'ethnicity',
   profession: 'profession',
+  professions: 'profession',
   occupation: 'profession',
+  occupations: 'profession',
   'years active': 'years_active',
   active: 'years_active',
   'career status': 'career_status',
   status: 'career_status',
+  sexuality: 'sexuality',
+  'sexual orientation': 'sexuality',
   'hair color': 'hair_color',
+  'hair colour': 'hair_color',
   hair: 'hair_color',
   'eye color': 'eye_color',
+  'eye colour': 'eye_color',
   eyes: 'eye_color',
   height: 'height',
   weight: 'weight',
@@ -39,6 +45,9 @@ const STAT_LABEL_MAP: Record<string, string> = {
   piercings: 'piercings',
   'shoe size': 'shoe_size',
   'astrological sign': 'astrological_sign',
+  'zodiac sign': 'astrological_sign',
+  solo: 'performances',
+  performances: 'performances',
 };
 
 const IGNORED_STAT_KEYS = new Set([
@@ -53,6 +62,19 @@ const IGNORED_STAT_KEYS = new Set([
   'follow',
 ]);
 
+const SECTION_HEADING_RE =
+  /^(personal|body|performances|extra|biography|physical|measurements|stats)\b/i;
+
+const PHOTO_SECTION_HEADING_RE =
+  /\b(photos?|pictures?|gallery|galleries|uploaded\s+by\s+our\s+users|user\s+uploads?)\b/i;
+
+const IMAGE_EXT_RE = /\.(jpe?g|png|webp|gif)(?:[?#].*)?$/i;
+
+const EXCLUDED_GALLERY_PATH_RE =
+  /(flag|icon|logo|badge|sprite|banner|button|star|rating|social|pixel|spacer|blank|loader|spinner|ad[-_/]|advert|avatar_default)/i;
+
+const MAX_GALLERY_IMAGES = 60;
+
 function cleanText(raw: string | null | undefined): string {
   return (raw ?? '').replace(/\s+/g, ' ').trim();
 }
@@ -61,6 +83,26 @@ function cleanBioParagraph(raw: string | null | undefined): string {
   return cleanText(raw)
     .replace(/\s*(edit\s+bio|edit\s+about|read\s+more|show\s+less|report\s+error)\s*$/i, '')
     .trim();
+}
+
+function cleanStatValue(rawVal: string, canonicalKey: string): string {
+  let val = cleanText(rawVal)
+    .replace(/\b(show|hide)\s+conversions?\b/gi, '')
+    .replace(/\s*\[?\s*edit\s*\]?\s*$/i, '')
+    .trim();
+
+  if (canonicalKey === 'birthplace') {
+    val = val.replace(/\s*\(#\d+\)\s*$/i, '').trim();
+  }
+
+  if (canonicalKey === 'nationality') {
+    const parenOnly = /^\(([^()]+)\)$/.exec(val);
+    if (parenOnly) {
+      val = parenOnly[1].trim();
+    }
+  }
+
+  return val.replace(/^[:\-–—\s]+/, '').replace(/\s+/g, ' ').trim();
 }
 
 function resolveAbsoluteUrl(href: string, baseUrl: string): string | null {
@@ -219,12 +261,186 @@ function classifySocialUrl(rawUrl: string): BabepediaSocialLink | null {
 
 function extractValueWithoutLabel(container: Element, labelEl: Element): string {
   const clone = container.cloneNode(true) as Element;
-  const cloneLabel = clone.querySelector('.label, span.label, strong, b');
-  if (cloneLabel && cleanText(cloneLabel.textContent) === cleanText(labelEl.textContent)) {
-    cloneLabel.remove();
+  const targetLabel = cleanText(labelEl.textContent);
+  const candidates = clone.querySelectorAll('.label, span.label, span, strong, b, label');
+  for (const cand of Array.from(candidates)) {
+    if (cleanText(cand.textContent) === targetLabel) {
+      cand.remove();
+      break;
+    }
   }
-  clone.querySelectorAll('script, style, button, .edit, .editlink').forEach((n) => n.remove());
-  return cleanText(clone.textContent).replace(/^[:\-–—\s]+/, '').trim();
+  clone
+    .querySelectorAll('script, style, button, .edit, .editlink, .conversions, .conversion-toggle')
+    .forEach((n) => n.remove());
+  clone.querySelectorAll('a').forEach((a) => {
+    if (/^(show|hide)\s+conversions?$/i.test(cleanText(a.textContent))) {
+      a.remove();
+    }
+  });
+  let val = cleanText(clone.textContent).replace(/^[:\-–—\s]+/, '').trim();
+  if (!val) {
+    const img = container.querySelector('img[alt], img[title]');
+    if (img) {
+      val = cleanText(img.getAttribute('alt') || img.getAttribute('title'));
+    }
+  }
+  return val;
+}
+
+function isBabepediaHost(urlStr: string): boolean {
+  try {
+    const host = new URL(urlStr).hostname.toLowerCase();
+    return host === 'babepedia.com' || host.endsWith('.babepedia.com');
+  } catch {
+    return false;
+  }
+}
+
+function upgradeThumbnailUrl(urlStr: string): string {
+  return urlStr
+    .replace(/(\/user-uploads\/[^?#]+?)_thumb(\.(?:jpe?g|png|webp))$/i, '$1$2')
+    .replace(/(\/pics\/[^?#]+?)_thumb(\.(?:jpe?g|png|webp))$/i, '$1$2')
+    .replace(/(\/galleries\/[^?#]+?)_thumb(\.(?:jpe?g|png|webp))$/i, '$1$2');
+}
+
+function isCandidateGalleryImage(
+  urlStr: string,
+  avatarNorm: string | null,
+  requirePhotoPath: boolean
+): boolean {
+  if (!urlStr || !isBabepediaHost(urlStr)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(urlStr);
+  } catch {
+    return false;
+  }
+  const pathLower = parsed.pathname.toLowerCase();
+  if (!IMAGE_EXT_RE.test(pathLower)) return false;
+  if (EXCLUDED_GALLERY_PATH_RE.test(pathLower)) return false;
+
+  const norm = `${parsed.origin}${parsed.pathname}`.toLowerCase();
+  if (avatarNorm && norm === avatarNorm) return false;
+
+  if (requirePhotoPath) {
+    return (
+      pathLower.includes('/user-uploads/') ||
+      pathLower.includes('/pics/') ||
+      pathLower.includes('/galleries/') ||
+      pathLower.includes('/gallery/') ||
+      pathLower.includes('/uploads/')
+    );
+  }
+  return true;
+}
+
+function extractGalleryImages(
+  doc: Document,
+  pageUrl: string,
+  avatarUrl: string | null
+): string[] {
+  let avatarNorm: string | null = null;
+  if (avatarUrl) {
+    try {
+      const p = new URL(avatarUrl);
+      avatarNorm = `${p.origin}${p.pathname}`.toLowerCase();
+    } catch {
+      avatarNorm = null;
+    }
+  }
+
+  const results: string[] = [];
+  const seen = new Set<string>();
+
+  const pushCandidate = (rawUrl: string | null | undefined, requirePhotoPath: boolean) => {
+    if (!rawUrl || results.length >= MAX_GALLERY_IMAGES) return;
+    const abs = resolveAbsoluteUrl(rawUrl, pageUrl);
+    if (!abs) return;
+    const upgraded = upgradeThumbnailUrl(abs);
+    if (!isCandidateGalleryImage(upgraded, avatarNorm, requirePhotoPath)) return;
+    const key = upgraded.split('#')[0].split('?')[0].toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    results.push(upgraded);
+  };
+
+  const inspectContainer = (root: ParentNode, requirePhotoPath: boolean) => {
+    root.querySelectorAll('a[href]').forEach((a) => {
+      const href = a.getAttribute('href');
+      if (href && IMAGE_EXT_RE.test(href)) {
+        pushCandidate(href, requirePhotoPath);
+      }
+    });
+    root.querySelectorAll('img').forEach((img) => {
+      const parentA = img.closest('a[href]');
+      const parentHref = parentA?.getAttribute('href');
+      if (parentHref && IMAGE_EXT_RE.test(parentHref)) {
+        pushCandidate(parentHref, requirePhotoPath);
+        return;
+      }
+      const wAttr = Number(img.getAttribute('width') || 0);
+      const hAttr = Number(img.getAttribute('height') || 0);
+      if ((wAttr > 0 && wAttr < 90) || (hAttr > 0 && hAttr < 90)) return;
+      const src =
+        img.getAttribute('data-full') ||
+        img.getAttribute('data-original') ||
+        img.getAttribute('data-src') ||
+        img.getAttribute('src');
+      if (src) pushCandidate(src, requirePhotoPath);
+    });
+  };
+
+  // Strategy 1: Known Babepedia gallery containers
+  for (const sel of [
+    '#gallery',
+    '#useruploads',
+    '#user-uploads',
+    '#photos',
+    '.gallery',
+    '.user-uploads',
+    '.profimg-gallery',
+    '.photo-grid',
+    '.thumbs',
+  ]) {
+    doc.querySelectorAll(sel).forEach((el) => inspectContainer(el, false));
+  }
+
+  // Strategy 2: Headings matching "<Name> Photos (Uploaded By Our Users)" or "Gallery"
+  const headings = Array.from(doc.querySelectorAll('h1, h2, h3, h4, .heading, .section-title'));
+  for (const heading of headings) {
+    if (!PHOTO_SECTION_HEADING_RE.test(cleanText(heading.textContent))) continue;
+    let sib = heading.nextElementSibling;
+    let steps = 0;
+    while (sib && steps < 12) {
+      const tag = sib.tagName.toLowerCase();
+      if (['h1', 'h2', 'h3', 'h4'].includes(tag)) break;
+      inspectContainer(sib, false);
+      sib = sib.nextElementSibling;
+      steps += 1;
+    }
+  }
+
+  // Strategy 3: Global scan for explicit Babepedia photo paths (/user-uploads/, /pics/, /galleries/)
+  doc.querySelectorAll('a[href]').forEach((a) => {
+    const href = a.getAttribute('href');
+    if (href && IMAGE_EXT_RE.test(href)) {
+      pushCandidate(href, true);
+    }
+  });
+  doc.querySelectorAll('img').forEach((img) => {
+    if (img.closest('#profimg, .profimg, #profilepic, header, nav, footer')) return;
+    const wAttr = Number(img.getAttribute('width') || 0);
+    const hAttr = Number(img.getAttribute('height') || 0);
+    if ((wAttr > 0 && wAttr < 90) || (hAttr > 0 && hAttr < 90)) return;
+    const src =
+      img.getAttribute('data-full') ||
+      img.getAttribute('data-original') ||
+      img.getAttribute('data-src') ||
+      img.getAttribute('src');
+    if (src) pushCandidate(src, true);
+  });
+
+  return results;
 }
 
 export function parseBabepediaHtmlClient(
@@ -272,52 +488,212 @@ export function parseBabepediaHtmlClient(
     );
   }
 
-  // Stats
+  // Stats (5-strategy extractor matching backend)
   const metadata_json: Record<string, string> = {};
-  const recordStat = (rawKey: string, rawVal: string) => {
+  const recordStat = (rawKey: string, rawVal: string, strictKnown = false) => {
     const key = cleanText(rawKey).replace(/:$/, '').trim();
-    const val = cleanText(rawVal).trim();
-    if (!key || !val) return;
+    if (!key || key.length > 48) return;
     const lowerKey = key.toLowerCase();
+    if (IGNORED_STAT_KEYS.has(lowerKey)) return;
+
+    const canonical =
+      STAT_LABEL_MAP[lowerKey] ??
+      (strictKnown ? '' : lowerKey.replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, ''));
+    if (!canonical) return;
+
+    const val = cleanStatValue(rawVal, canonical);
     if (
-      IGNORED_STAT_KEYS.has(lowerKey) ||
-      ['unknown', 'n/a', 'none', '-'].includes(val.toLowerCase()) ||
-      key.length > 48 ||
-      val.length > 180
+      !val ||
+      val.length > 220 ||
+      ['unknown', 'n/a', 'none', '-'].includes(val.toLowerCase())
     ) {
       return;
     }
-    const canonical =
-      STAT_LABEL_MAP[lowerKey] ??
-      lowerKey.replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
-    if (canonical && !(canonical in metadata_json)) {
+    if (!(canonical in metadata_json)) {
       metadata_json[canonical] = val;
     }
   };
 
-  doc.querySelectorAll('#biolist li, #personalinfo li, .biolist li, .info-list li').forEach((li) => {
-    const labelEl = li.querySelector('.label, span.label, strong, b');
+  const parseBrLines = (el: Element, strictKnown = false): boolean => {
+    if (!el.querySelector('br')) return false;
+    const clone = el.cloneNode(true) as Element;
+    clone
+      .querySelectorAll('script, style, button, .edit, .editlink, .conversions, .conversion-toggle')
+      .forEach((n) => n.remove());
+    clone.querySelectorAll('a').forEach((a) => {
+      if (/^(show|hide)\s+conversions?$/i.test(cleanText(a.textContent))) {
+        a.remove();
+      }
+    });
+    clone.querySelectorAll('br').forEach((br) => {
+      br.replaceWith('\n');
+    });
+    let found = false;
+    for (const line of (clone.textContent ?? '').split('\n')) {
+      const cleanedLine = cleanText(line);
+      const colonIdx = cleanedLine.indexOf(':');
+      if (colonIdx <= 0 || colonIdx > 48 || cleanedLine.length > 280) continue;
+      const beforeCount = Object.keys(metadata_json).length;
+      const labelPart = cleanedLine.slice(0, colonIdx);
+      const valPart = cleanedLine.slice(colonIdx + 1);
+      if (/alias|aka|also known/i.test(labelPart)) {
+        pushAliases(valPart);
+      } else {
+        recordStat(labelPart, valPart, strictKnown);
+      }
+      if (Object.keys(metadata_json).length > beforeCount) found = true;
+    }
+    return found;
+  };
+
+  const extractFromElement = (el: Element, strictKnown = false) => {
+    if (el.querySelector('br') && parseBrLines(el, strictKnown)) {
+      return;
+    }
+
+    const fullPreview = cleanText(el.textContent);
+    let labelEl: Element | null = el.querySelector('.label, span.label, span.key, dt');
+    if (!labelEl) {
+      const cand = el.querySelector('strong, b, label');
+      if (cand) {
+        const candText = cleanText(cand.textContent);
+        const candClean = candText.replace(/:$/, '').trim().toLowerCase();
+        if (
+          candText &&
+          (candText.endsWith(':') ||
+            candClean in STAT_LABEL_MAP ||
+            fullPreview.toLowerCase().startsWith(`${candClean}:`))
+        ) {
+          labelEl = cand;
+        }
+      }
+    }
+
     if (labelEl) {
       const labelText = cleanText(labelEl.textContent);
-      const valText = extractValueWithoutLabel(li, labelEl);
+      const valText = extractValueWithoutLabel(el, labelEl);
       if (/alias|aka|also known/i.test(labelText)) {
         pushAliases(valText);
-      } else {
-        recordStat(labelText, valText);
+        return;
       }
-    } else {
-      const raw = cleanText(li.textContent);
-      const colonIdx = raw.indexOf(':');
-      if (colonIdx > 0) {
-        recordStat(raw.slice(0, colonIdx), raw.slice(colonIdx + 1));
+      if (labelText && valText) {
+        recordStat(labelText, valText, strictKnown);
+        return;
+      }
+    }
+
+    const clone = el.cloneNode(true) as Element;
+    clone
+      .querySelectorAll('script, style, button, .edit, .editlink, .conversions, .conversion-toggle')
+      .forEach((n) => n.remove());
+    clone.querySelectorAll('a').forEach((a) => {
+      if (/^(show|hide)\s+conversions?$/i.test(cleanText(a.textContent))) {
+        a.remove();
+      }
+    });
+    const raw = cleanText(clone.textContent);
+    const colonIdx = raw.indexOf(':');
+    if (colonIdx > 0 && colonIdx <= 48) {
+      const labelPart = raw.slice(0, colonIdx);
+      let valPart = raw.slice(colonIdx + 1);
+      if (!valPart.trim()) {
+        const img = el.querySelector('img[alt], img[title]');
+        if (img) valPart = cleanText(img.getAttribute('alt') || img.getAttribute('title'));
+      }
+      if (/alias|aka|also known/i.test(labelPart)) {
+        pushAliases(valPart);
+      } else {
+        recordStat(labelPart, valPart, strictKnown);
+      }
+    }
+  };
+
+  // Strategy 1: Known biography & info list containers
+  doc
+    .querySelectorAll(
+      '#biolist li, #personalinfo li, #biography li, #info li, .biolist li, .biography li, .info-list li, .info-grid li, .stats li, .personal-info li, .bio-section li, #biolist p, #biography p, #personalinfo p'
+    )
+    .forEach((el) => extractFromElement(el, false));
+
+  // Strategy 2: Definition lists (<dl><dt>...</dt><dd>...</dd></dl>)
+  doc.querySelectorAll('dl').forEach((dl) => {
+    const children = Array.from(dl.children);
+    for (let i = 0; i < children.length - 1; i += 1) {
+      if (
+        children[i].tagName.toLowerCase() === 'dt' &&
+        children[i + 1].tagName.toLowerCase() === 'dd'
+      ) {
+        const labelText = cleanText(children[i].textContent);
+        let valText = cleanText(children[i + 1].textContent);
+        if (!valText) {
+          const img = children[i + 1].querySelector('img[alt], img[title]');
+          if (img) valText = cleanText(img.getAttribute('alt') || img.getAttribute('title'));
+        }
+        if (/alias|aka|also known/i.test(labelText)) {
+          pushAliases(valText);
+        } else {
+          recordStat(labelText, valText, false);
+        }
       }
     }
   });
 
-  doc.querySelectorAll('#personalinfo tr, #biolist tr, table.infobox tr').forEach((tr) => {
+  // Strategy 3: Section headings (Personal, Body, Performances, Extra, Biography, etc.)
+  doc.querySelectorAll('h2, h3, h4, h5, .section-header, .bio-heading').forEach((heading) => {
+    if (!SECTION_HEADING_RE.test(cleanText(heading.textContent))) return;
+    let sib = heading.nextElementSibling;
+    let steps = 0;
+    while (sib && steps < 25) {
+      const tag = sib.tagName.toLowerCase();
+      if (['h1', 'h2', 'h3', 'h4', 'h5'].includes(tag)) break;
+      if (tag === 'ul' || tag === 'ol') {
+        sib.querySelectorAll('li').forEach((li) => extractFromElement(li, false));
+      } else if (tag === 'dl') {
+        const kids = Array.from(sib.children);
+        for (let i = 0; i < kids.length - 1; i += 1) {
+          if (kids[i].tagName.toLowerCase() === 'dt' && kids[i + 1].tagName.toLowerCase() === 'dd') {
+            recordStat(kids[i].textContent ?? '', kids[i + 1].textContent ?? '', false);
+          }
+        }
+      } else if (tag === 'p' || tag === 'li') {
+        extractFromElement(sib, false);
+      } else if (tag === 'div' || tag === 'section') {
+        const innerItems = sib.querySelectorAll('li, p');
+        if (innerItems.length > 0) {
+          innerItems.forEach((item) => extractFromElement(item, false));
+        } else if (sib.querySelectorAll('div').length === 0) {
+          extractFromElement(sib, false);
+        }
+      }
+      sib = sib.nextElementSibling;
+      steps += 1;
+    }
+  });
+
+  // Strategy 4: Infobox tables
+  doc.querySelectorAll('#personalinfo tr, #biolist tr, #biography tr, table.infobox tr').forEach((tr) => {
     const cells = tr.querySelectorAll('th, td');
     if (cells.length >= 2) {
-      recordStat(cells[0].textContent ?? '', cells[1].textContent ?? '');
+      recordStat(cells[0].textContent ?? '', cells[1].textContent ?? '', false);
+    }
+  });
+
+  // Strategy 5: Universal known-label fallback scan
+  doc.querySelectorAll('li, p, div').forEach((el) => {
+    if (el.tagName.toLowerCase() === 'div' && el.querySelector('div, ul, ol, table, section')) {
+      return;
+    }
+    if (el.querySelector('br')) {
+      parseBrLines(el, true);
+      return;
+    }
+    const text = cleanText(el.textContent);
+    if (!text || text.length > 260) return;
+    const colonIdx = text.indexOf(':');
+    if (colonIdx <= 0 || colonIdx > 40) return;
+    const candidateLabel = text.slice(0, colonIdx).trim().toLowerCase();
+    if (candidateLabel in STAT_LABEL_MAP) {
+      extractFromElement(el, true);
     }
   });
 
@@ -415,6 +791,9 @@ export function parseBabepediaHtmlClient(
     }
   }
 
+  // Gallery images
+  const gallery_images = extractGalleryImages(doc, pageUrl, avatar_url);
+
   // Social links
   const seenUrls = new Set<string>();
   const social_links: BabepediaSocialLink[] = [];
@@ -452,5 +831,6 @@ export function parseBabepediaHtmlClient(
     aliases,
     metadata_json,
     social_links,
+    gallery_images,
   };
 }

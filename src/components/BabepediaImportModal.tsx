@@ -6,6 +6,7 @@ import {
   Download,
   ExternalLink,
   Globe,
+  Images,
   Loader2,
   Plus,
   Trash2,
@@ -74,6 +75,8 @@ export function BabepediaImportModal({
   const [knownStats, setKnownStats] = useState<Record<string, string>>({});
   const [customStats, setCustomStats] = useState<CustomStatRow[]>([]);
   const [socialLinks, setSocialLinks] = useState<EditableSocialLink[]>([]);
+  const [galleryImages, setGalleryImages] = useState<string[]>([]);
+  const [importGalleryImages, setImportGalleryImages] = useState(true);
 
   // Quick-add extra link state
   const [newLinkPlatform, setNewLinkPlatform] = useState<PlatformType>('instagram');
@@ -91,6 +94,8 @@ export function BabepediaImportModal({
     setNewAlias('');
     setNewLinkUrl('');
     setNewLinkHandle('');
+    setGalleryImages([]);
+    setImportGalleryImages(true);
   }, [open]);
 
   if (!open) return null;
@@ -122,6 +127,11 @@ export function BabepediaImportModal({
         auto_sync_enabled: link.auto_sync_enabled ?? link.platform !== 'other',
       }))
     );
+    const extractedGallery = (preview.gallery_images ?? []).filter((u) =>
+      isSafeHttpUrl(u)
+    );
+    setGalleryImages(extractedGallery);
+    setImportGalleryImages(extractedGallery.length > 0);
     setStep('review');
   };
 
@@ -233,6 +243,7 @@ export function BabepediaImportModal({
       aliases: finalAliases,
       metadata_json,
       social_links: selectedLinks,
+      gallery_images: importGalleryImages ? galleryImages : [],
     });
   };
 
@@ -377,16 +388,18 @@ export function BabepediaImportModal({
                 />
                 <p className="mt-1.5 text-xs text-zinc-500">
                   Parses the exact About section, full physical/career stats, aliases,
-                  avatar, and social handles locally — works even when Cloudflare blocks
-                  automated fetches or in browser-only preview.
+                  avatar, profile gallery photos, and social handles locally — works even
+                  when Cloudflare blocks automated fetches or in browser-only preview.
                 </p>
               </div>
             ) : (
               <p className="text-xs leading-relaxed text-zinc-500">
                 Fetches the profile through Trove&apos;s FastAPI backend to extract the
                 About bio, personal &amp; physical stats (measurements, bra size, breast
-                type, body type, etc.), aliases, avatar, and social links. If Cloudflare
-                blocks the fetch or you are testing in browser-only preview, switch to{' '}
+                type, body type, etc.), aliases, avatar, profile gallery photos (saved
+                into <code className="text-zinc-400">Gallery/</code>), and social links.
+                If Cloudflare blocks the fetch or you are testing in browser-only preview,
+                switch to{' '}
                 <button
                   type="button"
                   onClick={() => setInputMode('html')}
@@ -902,6 +915,71 @@ export function BabepediaImportModal({
                   </button>
                 </div>
               </div>
+
+              {/* Extracted Profile Gallery Images */}
+              {galleryImages.length > 0 && (
+                <div className="space-y-2.5 border-t border-zinc-800/70 pt-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-2 text-xs font-medium text-zinc-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={importGalleryImages}
+                        onChange={(e) => setImportGalleryImages(e.target.checked)}
+                        className="accent-rose-600"
+                      />
+                      <Images className="h-3.5 w-3.5 text-zinc-400" />
+                      <span>
+                        Import Profile Gallery Images into{' '}
+                        <code className="font-mono text-[11px] text-zinc-400">
+                          {name.trim() || 'Performer'}/Gallery/
+                        </code>
+                      </span>
+                    </label>
+                    <span className="font-mono text-xs tabular-nums text-zinc-500">
+                      {importGalleryImages ? galleryImages.length : 0} /{' '}
+                      {galleryImages.length} photos
+                    </span>
+                  </div>
+
+                  {importGalleryImages && (
+                    <div className="grid grid-cols-4 gap-2 sm:grid-cols-6">
+                      {galleryImages.slice(0, 12).map((imgUrl, idx) => (
+                        <div
+                          key={imgUrl}
+                          className="group relative aspect-square overflow-hidden rounded-md border border-zinc-800 bg-zinc-900"
+                        >
+                          <img
+                            src={imgUrl}
+                            alt={`Gallery ${idx + 1}`}
+                            referrerPolicy="no-referrer"
+                            loading="lazy"
+                            className={`h-full w-full object-cover transition-all ${
+                              isBlurred ? 'blur-lg scale-110 brightness-75' : ''
+                            }`}
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setGalleryImages((prev) =>
+                                prev.filter((u) => u !== imgUrl)
+                              )
+                            }
+                            aria-label={`Remove gallery image ${idx + 1}`}
+                            className="absolute right-1 top-1 rounded bg-black/75 p-0.5 text-zinc-300 opacity-0 transition-opacity hover:text-rose-400 group-hover:opacity-100"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ))}
+                      {galleryImages.length > 12 && (
+                        <div className="flex aspect-square items-center justify-center rounded-md border border-zinc-800 bg-zinc-900/70 font-mono text-xs text-zinc-400">
+                          +{galleryImages.length - 12} more
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Footer */}

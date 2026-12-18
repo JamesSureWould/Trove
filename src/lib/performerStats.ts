@@ -7,13 +7,16 @@ export interface StatFieldDefinition {
 }
 
 export const PROFILE_CAREER_FIELDS: StatFieldDefinition[] = [
+  { key: 'age', label: 'Age', placeholder: 'e.g. 24 years old' },
   { key: 'birthdate', label: 'Born', placeholder: 'e.g. Jan 15, 1998' },
   { key: 'birthplace', label: 'Birthplace', placeholder: 'e.g. Milan, Italy' },
   { key: 'nationality', label: 'Nationality', placeholder: 'e.g. American' },
   { key: 'ethnicity', label: 'Ethnicity', placeholder: 'e.g. Caucasian' },
   { key: 'profession', label: 'Profession', placeholder: 'e.g. Model' },
+  { key: 'sexuality', label: 'Sexuality', placeholder: 'e.g. Bisexual' },
   { key: 'years_active', label: 'Years Active', placeholder: 'e.g. 2020 - Present' },
   { key: 'career_status', label: 'Status', placeholder: 'e.g. Active' },
+  { key: 'performances', label: 'Performances', placeholder: 'e.g. Solo / Implied' },
 ];
 
 export const PHYSICAL_STATS_FIELDS: StatFieldDefinition[] = [

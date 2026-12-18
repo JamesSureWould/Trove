@@ -189,6 +189,7 @@ export interface BabepediaPreviewResponse {
   aliases: string[];
   metadata_json: Record<string, string>;
   social_links: BabepediaSocialLink[];
+  gallery_images?: string[];
   preview_mode?: boolean;
 }
 
@@ -202,6 +203,7 @@ export interface BabepediaImportPayload {
   metadata_json: Record<string, string>;
   stash_id?: string | null;
   social_links: BabepediaSocialLink[];
+  gallery_images?: string[];
 }
 
 export interface ScanStatusResponse {

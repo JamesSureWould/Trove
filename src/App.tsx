@@ -386,6 +386,8 @@ function TroveWorkspace() {
     mutationFn: (payload: BabepediaImportPayload) => api.importBabepedia(payload),
     onSuccess: (imported) => {
       qc.invalidateQueries({ queryKey: ['performers'] });
+      qc.invalidateQueries({ queryKey: ['media'] });
+      qc.invalidateQueries({ queryKey: ['tags'] });
       setBabepediaModalOpen(false);
       setBabepediaError(null);
       setActiveSection('performers');

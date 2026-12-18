@@ -382,16 +382,30 @@ class BabepediaPreviewResponse(BaseModel):
     aliases: List[str] = Field(default_factory=list)
     metadata_json: Dict[str, str] = Field(default_factory=dict)
     social_links: List[BabepediaSocialLinkSchema] = Field(default_factory=list)
+    gallery_images: List[str] = Field(default_factory=list)
 
 
 class BabepediaImportRequest(PerformerBase):
     avatar_url: Optional[str] = Field(default=None, max_length=1024)
     social_links: List[BabepediaSocialLinkSchema] = Field(default_factory=list)
+    gallery_images: List[str] = Field(default_factory=list)
 
     @field_validator("avatar_url")
     @classmethod
     def validate_avatar_url(cls, v: Optional[str]) -> Optional[str]:
         return _validate_http_url(v)
+
+    @field_validator("gallery_images")
+    @classmethod
+    def validate_gallery_images(cls, urls: List[str]) -> List[str]:
+        cleaned: List[str] = []
+        seen: set[str] = set()
+        for raw in urls[:100]:
+            validated = _validate_http_url(raw)
+            if validated and validated not in seen:
+                seen.add(validated)
+                cleaned.append(validated)
+        return cleaned
 
 
 # ==============================================================================

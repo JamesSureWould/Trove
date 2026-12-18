@@ -21,6 +21,7 @@ from app.services.babepedia import (
     BabepediaScraperError,
     download_babepedia_avatar,
     fetch_babepedia_preview,
+    import_babepedia_gallery_images,
     parse_babepedia_html,
 )
 
@@ -63,6 +64,7 @@ async def preview_babepedia_profile(
             )
             for link in data.social_links
         ],
+        gallery_images=data.gallery_images,
     )
 
 
@@ -118,6 +120,14 @@ async def import_babepedia_performer(
                 sync_interval_minutes=link.sync_interval_minutes,
                 source_override=link.source_override,
             )
+        )
+
+    if payload.gallery_images:
+        await import_babepedia_gallery_images(
+            db=db,
+            performer=performer,
+            image_urls=payload.gallery_images,
+            referer_url=payload.babepedia_url,
         )
 
     await db.commit()

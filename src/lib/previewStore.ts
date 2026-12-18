@@ -1002,6 +1002,7 @@ export const previewStore = {
       aliases: [],
       metadata_json: {},
       social_links: [],
+      gallery_images: [],
       preview_mode: true,
     };
   },
@@ -1040,9 +1041,62 @@ export const previewStore = {
       created_at: now,
     }));
 
+    const galleryUrls = (payload.gallery_images ?? []).filter((u) =>
+      /^https?:\/\//i.test(u)
+    );
+    let nextMediaId = Math.max(1000, ...state.media.map((m) => m.id)) + 1;
+    let nextProvId =
+      Math.max(
+        200,
+        ...state.media.flatMap((m) => m.provenance.map((pr) => pr.id))
+      ) + 1;
+
+    const performerName = payload.name.trim();
+    const addedMedia: MediaItem[] = galleryUrls.map((imgUrl, idx) => {
+      const id = nextMediaId++;
+      return {
+        id,
+        performer_id: performerId,
+        performer_name: performerName,
+        performer_slug: candidate,
+        file_path: `${performerName}/Gallery/babepedia_${idx + 1}.jpg`,
+        thumb_path: `${id}_thumb.webp`,
+        media_url: imgUrl,
+        thumb_url: imgUrl,
+        media_type: 'image',
+        primary_platform: 'other',
+        width: null,
+        height: null,
+        file_size: 0,
+        duration_sec: null,
+        sha256: `preview-babepedia-${performerId}-${idx + 1}`,
+        phash: null,
+        original_posted_at: null,
+        rating: 0,
+        is_favorite: false,
+        is_trashed: false,
+        created_at: now,
+        tags: ['platform:other', 'source:babepedia'],
+        provenance: [
+          {
+            id: nextProvId++,
+            media_item_id: id,
+            platform: 'other',
+            source_url: imgUrl,
+            post_id: null,
+            post_title: 'Babepedia Gallery',
+            post_caption: null,
+            posted_at: null,
+            subreddit: null,
+            discovered_at: now,
+          },
+        ],
+      };
+    });
+
     const performer: Performer = {
       id: performerId,
-      name: payload.name.trim(),
+      name: performerName,
       slug: candidate,
       bio: payload.bio?.trim() || null,
       avatar_path: payload.avatar_url || payload.avatar_path || null,
@@ -1051,12 +1105,15 @@ export const previewStore = {
       metadata_json: payload.metadata_json,
       stash_id: payload.stash_id?.trim() || null,
       created_at: now,
-      media_count: 0,
+      media_count: addedMedia.length,
       source_count: sources.length,
       tracked_sources: sources,
     };
 
     state.performers.push(performer);
+    if (addedMedia.length > 0) {
+      state.media.push(...addedMedia);
+    }
     saveState(state);
     return performer;
   },
