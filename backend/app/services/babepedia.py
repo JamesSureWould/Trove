@@ -9,6 +9,7 @@ import ipaddress
 import re
 import socket
 from dataclasses import dataclass, field
+from http.cookiejar import MozillaCookieJar
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
@@ -16,6 +17,11 @@ from urllib.parse import parse_qs, unquote, urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup, NavigableString, Tag
 from PIL import Image, ImageOps
+
+try:
+    from curl_cffi.requests import AsyncSession as CurlAsyncSession
+except ImportError:  # pragma: no cover - optional fallback outside Docker
+    CurlAsyncSession = None  # type: ignore[assignment]
 
 from app.config import get_settings
 
@@ -25,6 +31,7 @@ ALLOWED_BABEPEDIA_HOSTS: frozenset[str] = frozenset(
 MAX_HTML_BYTES = 5 * 1024 * 1024
 MAX_AVATAR_BYTES = 10 * 1024 * 1024
 MAX_REDIRECTS = 4
+IMPERSONATE_PROFILES: Tuple[str, ...] = ("chrome", "safari")
 
 REQUEST_HEADERS = {
     "User-Agent": (
@@ -172,17 +179,140 @@ def validate_babepedia_url(raw_url: str, *, allow_subdomains: bool = False) -> s
     return cleaned
 
 
-async def _safe_fetch_bytes(
-    url: str,
+def _load_babepedia_cookies() -> Dict[str, str]:
+    """Load any babepedia.com cookies (e.g. cf_clearance) from /config/cookies/other.txt or global.txt."""
+    cookies: Dict[str, str] = {}
+    try:
+        cookies_dir = get_settings().cookies_dir
+    except Exception:
+        return cookies
+
+    # Load global first, then 'other' so scope-specific cookies override global ones.
+    for filename in ("global.txt", "other.txt"):
+        cookie_path = cookies_dir / filename
+        if not cookie_path.is_file():
+            continue
+        jar = MozillaCookieJar()
+        try:
+            jar.load(str(cookie_path), ignore_discard=True, ignore_expires=False)
+        except Exception:
+            continue
+        for cookie in jar:
+            domain = (cookie.domain or "").lstrip(".").lower()
+            if domain == "babepedia.com" or domain.endswith(".babepedia.com"):
+                if cookie.name and cookie.value is not None:
+                    cookies[cookie.name] = cookie.value
+    return cookies
+
+
+def _is_cloudflare_challenge(status_code: int, body: bytes) -> bool:
+    if status_code not in (403, 429, 503):
+        return False
+    sample = body[:4096].decode("utf-8", errors="ignore").lower()
+    return (
+        "just a moment" in sample
+        or "cf-browser-verification" in sample
+        or "challenge-platform" in sample
+        or "attention required! | cloudflare" in sample
+    )
+
+
+async def _fetch_with_curl_cffi(
+    start_url: str,
     *,
     max_bytes: int,
-    allow_subdomains: bool = False,
-    referer: Optional[str] = None,
+    allow_subdomains: bool,
+    referer: Optional[str],
+    cookies: Dict[str, str],
 ) -> Tuple[bytes, str]:
-    """Fetch URL with strict host allowlist, DNS SSRF checks, bounded redirects, and size cap."""
-    current_url = await asyncio.to_thread(
-        validate_babepedia_url, url, allow_subdomains=allow_subdomains
+    """Fetch Babepedia using real browser TLS/HTTP2 impersonation via curl-cffi."""
+    assert CurlAsyncSession is not None
+    last_status = 403
+    saw_http_block = False
+    last_exc: Optional[Exception] = None
+
+    for profile in IMPERSONATE_PROFILES:
+        current_url = start_url
+        headers: Dict[str, str] = {
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        if referer:
+            headers["Referer"] = referer
+
+        try:
+            async with CurlAsyncSession(
+                impersonate=profile,
+                timeout=15.0,
+                headers=headers,
+                cookies=cookies or None,
+            ) as session:
+                for _ in range(MAX_REDIRECTS + 1):
+                    response = await session.get(current_url, allow_redirects=False)
+                    status_code = int(response.status_code)
+
+                    if status_code in (301, 302, 303, 307, 308):
+                        location = response.headers.get("location")
+                        if not location:
+                            raise BabepediaScraperError(
+                                "Redirect response missing Location."
+                            )
+                        next_url = urljoin(current_url, location)
+                        current_url = await asyncio.to_thread(
+                            validate_babepedia_url,
+                            next_url,
+                            allow_subdomains=allow_subdomains,
+                        )
+                        continue
+
+                    body = response.content or b""
+                    if status_code >= 400:
+                        last_status = status_code
+                        if status_code in (403, 429, 503) or _is_cloudflare_challenge(
+                            status_code, body
+                        ):
+                            saw_http_block = True
+                            break
+                        raise BabepediaScraperError(
+                            f"Babepedia returned HTTP {status_code}."
+                        )
+
+                    if len(body) > max_bytes:
+                        raise BabepediaScraperError(
+                            "Response exceeded maximum permitted size."
+                        )
+
+                    return body, current_url
+                else:
+                    raise BabepediaScraperError(
+                        "Too many redirects while fetching Babepedia URL."
+                    )
+        except BabepediaScraperError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            continue
+
+    if last_exc and not saw_http_block:
+        raise BabepediaScraperError(
+            f"Babepedia fetch failed ({last_exc}). "
+            "You can switch to 'Paste Page HTML' to import this profile directly."
+        )
+
+    raise BabepediaScraperError(
+        f"Babepedia returned HTTP {last_status} (Cloudflare bot protection). "
+        "Switch to 'Paste Page HTML' or upload a browser cookies.txt (under Settings → Cookies → Other) containing your babepedia.com session."
     )
+
+
+async def _fetch_with_httpx(
+    start_url: str,
+    *,
+    max_bytes: int,
+    allow_subdomains: bool,
+    referer: Optional[str],
+    cookies: Dict[str, str],
+) -> Tuple[bytes, str]:
+    current_url = start_url
     headers = dict(REQUEST_HEADERS)
     if referer:
         headers["Referer"] = referer
@@ -191,6 +321,7 @@ async def _safe_fetch_bytes(
         timeout=httpx.Timeout(15.0, connect=8.0),
         follow_redirects=False,
         headers=headers,
+        cookies=cookies or None,
     ) as client:
         for _ in range(MAX_REDIRECTS + 1):
             async with client.stream("GET", current_url) as response:
@@ -225,6 +356,37 @@ async def _safe_fetch_bytes(
                 return b"".join(chunks), current_url
 
     raise BabepediaScraperError("Too many redirects while fetching Babepedia URL.")
+
+
+async def _safe_fetch_bytes(
+    url: str,
+    *,
+    max_bytes: int,
+    allow_subdomains: bool = False,
+    referer: Optional[str] = None,
+) -> Tuple[bytes, str]:
+    """Fetch URL with strict host allowlist, DNS SSRF checks, bounded redirects, and size cap."""
+    validated_url = await asyncio.to_thread(
+        validate_babepedia_url, url, allow_subdomains=allow_subdomains
+    )
+    cookies = await asyncio.to_thread(_load_babepedia_cookies)
+
+    if CurlAsyncSession is not None:
+        return await _fetch_with_curl_cffi(
+            validated_url,
+            max_bytes=max_bytes,
+            allow_subdomains=allow_subdomains,
+            referer=referer,
+            cookies=cookies,
+        )
+
+    return await _fetch_with_httpx(
+        validated_url,
+        max_bytes=max_bytes,
+        allow_subdomains=allow_subdomains,
+        referer=referer,
+        cookies=cookies,
+    )
 
 
 def _unwrap_outbound_url(raw_url: str) -> str:

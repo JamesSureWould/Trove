@@ -280,8 +280,22 @@ export function BabepediaImportModal({
         {step === 'input' ? (
           <form onSubmit={handleFetch} className="space-y-4 p-5">
             {activeError && (
-              <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200">
-                {activeError}
+              <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200 space-y-2">
+                <p>{activeError}</p>
+                {inputMode === 'url' &&
+                  /403|cloudflare|html/i.test(activeError) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInputMode('html');
+                        setLocalError(null);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-rose-400/40 bg-rose-500/20 px-2.5 py-1 text-[11px] font-medium text-rose-100 hover:bg-rose-500/30 transition-colors"
+                    >
+                      <Code2 className="h-3 w-3" />
+                      <span>Switch to Paste Page HTML</span>
+                    </button>
+                  )}
               </div>
             )}
 
