@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.git/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.db
+*.db-wal
+*.db-shm
+.env
+config/
+media/
