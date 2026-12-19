@@ -13,11 +13,13 @@ import {
   Lock,
   Menu,
   Play,
+  Ruler,
   Save,
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
 import { formatBytes, formatDate } from '@/src/lib/format';
+import type { UnitSystem } from '@/src/lib/performerStats';
 import { SYNC_INTERVAL_OPTIONS } from '@/src/lib/syncIntervals';
 import type {
   AuthPinUpdatePayload,
@@ -28,6 +30,7 @@ import type {
   RuntimeSettings,
   RuntimeSettingsUpdatePayload,
   ScanStatusResponse,
+  SyncMode,
 } from '@/src/types/api';
 
 interface SettingsViewProps {
@@ -51,6 +54,8 @@ interface SettingsViewProps {
   onLockNow: () => Promise<void>;
   isBlurred: boolean;
   onToggleBlur: () => void;
+  unitSystem: UnitSystem;
+  onChangeUnitSystem: (unit: UnitSystem) => void;
   onOpenMobileNav: () => void;
 }
 
@@ -115,6 +120,8 @@ export function SettingsView({
   onLockNow,
   isBlurred,
   onToggleBlur,
+  unitSystem,
+  onChangeUnitSystem,
   onOpenMobileNav,
 }: SettingsViewProps) {
   const isScanning = isTriggeringScan || Boolean(scanStatus?.is_running);
@@ -124,7 +131,8 @@ export function SettingsView({
   const [sleepMax, setSleepMax] = useState('4.5');
   const [sleepBetweenJobs, setSleepBetweenJobs] = useState('3');
   const [maxConcurrent, setMaxConcurrent] = useState('1');
-  const [maxItems, setMaxItems] = useState('0');
+  const [defaultSyncMode, setDefaultSyncMode] = useState<SyncMode>('unlimited');
+  const [maxItems, setMaxItems] = useState('30');
   const [autoSyncEnabled, setAutoSyncEnabled] = useState(false);
   const [autoSyncInterval, setAutoSyncInterval] = useState(360);
   const [globalPhashDedup, setGlobalPhashDedup] = useState(false);
@@ -160,7 +168,12 @@ export function SettingsView({
     setSleepMax(String(runtimeSettings.sleep_request_max));
     setSleepBetweenJobs(String(runtimeSettings.sleep_between_jobs_sec));
     setMaxConcurrent(String(runtimeSettings.max_concurrent_jobs));
-    setMaxItems(String(runtimeSettings.max_items_per_sync));
+    setDefaultSyncMode(runtimeSettings.default_sync_mode ?? 'unlimited');
+    setMaxItems(
+      runtimeSettings.max_items_per_sync > 0
+        ? String(runtimeSettings.max_items_per_sync)
+        : '30'
+    );
     setAutoSyncEnabled(runtimeSettings.auto_sync_enabled);
     setAutoSyncInterval(runtimeSettings.auto_sync_interval_minutes);
     setGlobalPhashDedup(runtimeSettings.global_phash_dedup);
@@ -186,6 +199,17 @@ export function SettingsView({
       return;
     }
 
+    if (
+      defaultSyncMode !== 'unlimited' &&
+      (!Number.isFinite(maxItemsVal) || Math.round(maxItemsVal) < 1)
+    ) {
+      setSettingsFeedback({
+        type: 'error',
+        text: 'Default item limit must be at least 1 when using Latest X or Backfill X mode.',
+      });
+      return;
+    }
+
     try {
       await onSaveRuntimeSettings({
         sleep_request_min: minVal,
@@ -194,9 +218,13 @@ export function SettingsView({
         max_concurrent_jobs: Number.isFinite(concurrentVal)
           ? Math.min(4, Math.max(1, Math.round(concurrentVal)))
           : 1,
-        max_items_per_sync: Number.isFinite(maxItemsVal)
-          ? Math.max(0, Math.round(maxItemsVal))
-          : 0,
+        default_sync_mode: defaultSyncMode,
+        max_items_per_sync:
+          defaultSyncMode === 'unlimited'
+            ? Number.isFinite(maxItemsVal)
+              ? Math.min(50000, Math.max(0, Math.round(maxItemsVal)))
+              : 0
+            : Math.min(50000, Math.max(1, Math.round(maxItemsVal))),
         auto_sync_enabled: autoSyncEnabled,
         auto_sync_interval_minutes: autoSyncInterval,
         global_phash_dedup: globalPhashDedup,
@@ -674,7 +702,7 @@ export function SettingsView({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="space-y-1.5">
                   <label
                     htmlFor="max-concurrent"
@@ -697,25 +725,6 @@ export function SettingsView({
 
                 <div className="space-y-1.5">
                   <label
-                    htmlFor="max-items"
-                    className="block text-xs font-medium text-zinc-300"
-                  >
-                    Max Items Per Sync (0 = all)
-                  </label>
-                  <input
-                    id="max-items"
-                    type="number"
-                    min="0"
-                    max="5000"
-                    step="10"
-                    value={maxItems}
-                    onChange={(e) => setMaxItems(e.target.value)}
-                    className="h-9 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 font-mono text-xs tabular-nums text-zinc-100 focus:border-zinc-600 focus:outline-none"
-                  />
-                </div>
-
-                <div className="space-y-1.5">
-                  <label
                     htmlFor="phash-threshold"
                     className="block text-xs font-medium text-zinc-300"
                   >
@@ -731,6 +740,93 @@ export function SettingsView({
                     className="h-9 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 font-mono text-xs tabular-nums text-zinc-100 focus:border-zinc-600 focus:outline-none"
                   />
                 </div>
+              </div>
+
+              {/* Default Sync Mode & Item Limit */}
+              <div className="space-y-3 border-t border-zinc-800/70 pt-4">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="default-sync-mode"
+                      className="block text-xs font-medium text-zinc-300"
+                    >
+                      Default Sync Mode
+                    </label>
+                    <select
+                      id="default-sync-mode"
+                      value={defaultSyncMode}
+                      onChange={(e) => {
+                        const nextMode = e.target.value as SyncMode;
+                        setDefaultSyncMode(nextMode);
+                        if (nextMode !== 'unlimited') {
+                          const parsed = Number(maxItems);
+                          if (!Number.isFinite(parsed) || parsed <= 0) {
+                            setMaxItems('30');
+                          }
+                        }
+                      }}
+                      className="h-9 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 text-xs text-zinc-100 focus:border-zinc-600 focus:outline-none"
+                    >
+                      <option value="unlimited">Unlimited — Sync entire feed</option>
+                      <option value="latest">Latest X — Check only newest X items</option>
+                      <option value="backfill">Backfill X — Download next X unseen items</option>
+                    </select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="max-items"
+                      className="block text-xs font-medium text-zinc-300"
+                    >
+                      {defaultSyncMode === 'backfill'
+                        ? 'Default Backfill Batch Size (new items)'
+                        : defaultSyncMode === 'latest'
+                          ? 'Default Latest Window (newest items)'
+                          : 'Default Item Limit (unused in Unlimited)'}
+                    </label>
+                    <input
+                      id="max-items"
+                      type="number"
+                      min={defaultSyncMode === 'unlimited' ? 0 : 1}
+                      max="50000"
+                      step="10"
+                      disabled={defaultSyncMode === 'unlimited'}
+                      value={defaultSyncMode === 'unlimited' ? '' : maxItems}
+                      placeholder={defaultSyncMode === 'unlimited' ? 'All items (Unlimited)' : '30'}
+                      onChange={(e) => setMaxItems(e.target.value)}
+                      className="h-9 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 font-mono text-xs tabular-nums text-zinc-100 placeholder:text-zinc-600 disabled:opacity-50 focus:border-zinc-600 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <p className="text-[11px] leading-relaxed text-zinc-500">
+                  {defaultSyncMode === 'latest' ? (
+                    <>
+                      <span className="font-medium text-amber-300">Latest X</span> inspects only
+                      the newest{' '}
+                      <span className="font-mono text-zinc-300">{maxItems || '30'}</span> feed
+                      items (including already-archived posts). Ideal for fast catch-up checks
+                      without scrolling deep into older history. Used by both default manual syncs
+                      and scheduled Auto-Sync.
+                    </>
+                  ) : defaultSyncMode === 'backfill' ? (
+                    <>
+                      <span className="font-medium text-sky-300">Backfill X</span> skips past
+                      already-archived posts and stops cleanly after downloading{' '}
+                      <span className="font-mono text-zinc-300">{maxItems || '30'}</span>{' '}
+                      brand-new files, then ingests them normally. Great for steadily archiving
+                      long-running feeds in safe batches. Used by both default manual syncs and
+                      scheduled Auto-Sync.
+                    </>
+                  ) : (
+                    <>
+                      <span className="font-medium text-zinc-300">Unlimited</span> runs until the
+                      entire feed completes (still skipping items already in the SQLite archive).
+                      Used by both default manual syncs and scheduled Auto-Sync, and can be
+                      overridden per run on Jobs or Performer Sources.
+                    </>
+                  )}
+                </p>
               </div>
 
               {/* Scheduled Auto-Sync Row */}
@@ -931,6 +1027,51 @@ export function SettingsView({
                 </button>
               </div>
 
+              {/* Measurement Units (Metric vs Imperial) */}
+              <div className="flex flex-col gap-3 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <Ruler className="h-3.5 w-3.5 text-zinc-400" />
+                    <p className="text-sm font-medium text-zinc-100">Measurement Units</p>
+                  </div>
+                  <p className="mt-0.5 text-xs text-zinc-500">
+                    Choose how performer height, weight, and body measurements display
+                    (values are stored standardized in metric).
+                  </p>
+                </div>
+
+                <div
+                  role="group"
+                  aria-label="Measurement unit system"
+                  className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 shrink-0"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={unitSystem === 'metric'}
+                    onClick={() => onChangeUnitSystem('metric')}
+                    className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                      unitSystem === 'metric'
+                        ? 'bg-zinc-800 text-zinc-100'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    Metric (cm, kg)
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={unitSystem === 'imperial'}
+                    onClick={() => onChangeUnitSystem('imperial')}
+                    className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                      unitSystem === 'imperial'
+                        ? 'bg-zinc-800 text-zinc-100'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    Imperial (ft/in, lbs)
+                  </button>
+                </div>
+              </div>
+
               {/* Optional PIN / Password Lock Screen */}
               <div className="px-5 py-4 space-y-3.5">
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -1110,6 +1251,12 @@ export function SettingsView({
                 <dt className="text-zinc-400">Config Volume</dt>
                 <dd className="font-mono text-zinc-200">
                   {health?.config_dir ?? '/config'}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between px-5 py-3.5">
+                <dt className="text-zinc-400">Downloads / Temp Volume</dt>
+                <dd className="font-mono text-zinc-200">
+                  {health?.downloads_dir ?? '/downloads'}
                 </dd>
               </div>
               <div className="flex items-center justify-between px-5 py-3.5">

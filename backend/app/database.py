@@ -88,3 +88,23 @@ async def init_db() -> None:
             await conn.execute(
                 text("ALTER TABLE tracked_sources ADD COLUMN source_override VARCHAR(128);")
             )
+
+        jobs_cols_res = await conn.execute(text("PRAGMA table_info(scrape_jobs);"))
+        existing_job_cols = {row[1] for row in jobs_cols_res.fetchall()}
+        if "max_items" not in existing_job_cols:
+            await conn.execute(
+                text("ALTER TABLE scrape_jobs ADD COLUMN max_items INTEGER;")
+            )
+        if "sync_mode" not in existing_job_cols:
+            await conn.execute(
+                text("ALTER TABLE scrape_jobs ADD COLUMN sync_mode VARCHAR(16);")
+            )
+
+        media_cols_res = await conn.execute(text("PRAGMA table_info(media_items);"))
+        existing_media_cols = {row[1] for row in media_cols_res.fetchall()}
+        if "posted_date_source" not in existing_media_cols:
+            await conn.execute(
+                text(
+                    "ALTER TABLE media_items ADD COLUMN posted_date_source VARCHAR(24);"
+                )
+            )

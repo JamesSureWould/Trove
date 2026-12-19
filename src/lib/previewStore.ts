@@ -1,4 +1,5 @@
 import { parseBabepediaHtmlClient } from '@/src/lib/babepediaParser';
+import { computeAgeAtPosting, parseBirthdateParts } from '@/src/lib/postedDate';
 import { matchesSearchQuery } from '@/src/lib/searchParser';
 import {
   folderToPlatform,
@@ -19,6 +20,7 @@ import type {
   Performer,
   PerformerCreatePayload,
   PerformerListResponse,
+  PerformerTimeline,
   PerformerUpdatePayload,
   ScanStatusResponse,
   TagSummary,
@@ -57,9 +59,10 @@ function createInitialState(): PreviewState {
       babepedia_url: 'https://www.babepedia.com/babe/Clara_Vance',
       aliases: ['@claravance', 'Clara V.'],
       metadata_json: {
-        height: '175 cm',
-        country: 'Canada',
-        active_since: '2021',
+        birthdate: '04/18/2001',
+        height: '175',
+        nationality: 'Canadian',
+        years_active: '2021–Present',
       },
       stash_id: null,
       created_at: '2026-11-04T12:00:00Z',
@@ -99,9 +102,10 @@ function createInitialState(): PreviewState {
       babepedia_url: null,
       aliases: ['@nadialaurent', 'Nadia L.'],
       metadata_json: {
-        height: '172 cm',
-        country: 'France',
-        active_since: '2020',
+        birthdate: '09/12/1999',
+        height: '172',
+        nationality: 'French',
+        years_active: '2020–Present',
       },
       stash_id: null,
       created_at: '2026-11-12T09:15:00Z',
@@ -141,9 +145,10 @@ function createInitialState(): PreviewState {
       babepedia_url: null,
       aliases: ['@amaraosei'],
       metadata_json: {
-        height: '178 cm',
-        country: 'United Kingdom',
-        active_since: '2022',
+        birthdate: '2002',
+        height: '178',
+        nationality: 'British',
+        years_active: '2022–Present',
       },
       stash_id: null,
       created_at: '2026-12-01T15:00:00Z',
@@ -581,6 +586,7 @@ export const previewStore = {
       version: '0.1.0',
       config_dir: '/config',
       media_dir: '/media',
+      downloads_dir: '/downloads',
       database_wal: true,
       global_phash_dedup: false,
       phash_threshold: 6,
@@ -691,9 +697,80 @@ export const previewStore = {
     saveState(state);
   },
 
+  getPerformerTimeline(performerId: number): PerformerTimeline {
+    const state = loadState();
+    const performer = state.performers.find((p) => p.id === performerId);
+    if (!performer) {
+      throw new Error('Performer not found.');
+    }
+
+    const activeItems = state.media.filter(
+      (m) => m.performer_id === performerId && !m.is_trashed
+    );
+    const verifiedDates = activeItems
+      .map((m) => m.original_posted_at)
+      .filter((d): d is string => Boolean(d))
+      .sort((a, b) => new Date(a).getTime() - new Date(b).getTime());
+
+    const yearCounts = new Map<number, number>();
+    for (const iso of verifiedDates) {
+      const yr = new Date(iso).getUTCFullYear();
+      if (!Number.isNaN(yr)) {
+        yearCounts.set(yr, (yearCounts.get(yr) ?? 0) + 1);
+      }
+    }
+
+    const years = Array.from(yearCounts.entries())
+      .map(([year, count]) => ({ year, count }))
+      .sort((a, b) => b.year - a.year);
+
+    const rawBirth = performer.metadata_json?.birthdate;
+    const birthParts = parseBirthdateParts(rawBirth);
+    const birthdatePrecision: 'day' | 'month' | 'year' | null = birthParts
+      ? birthParts.month !== null && birthParts.day !== null
+        ? 'day'
+        : birthParts.month !== null
+          ? 'month'
+          : 'year'
+      : null;
+
+    let minAge: number | null = null;
+    let maxAge: number | null = null;
+    for (const iso of verifiedDates) {
+      const age = computeAgeAtPosting(rawBirth, iso);
+      if (!age) continue;
+      if (minAge === null || age.minAge < minAge) minAge = age.minAge;
+      if (maxAge === null || age.maxAge > maxAge) maxAge = age.maxAge;
+    }
+
+    return {
+      performer_id: performerId,
+      total_items: activeItems.length,
+      verified_count: verifiedDates.length,
+      earliest_posted_at: verifiedDates[0] ?? null,
+      latest_posted_at: verifiedDates[verifiedDates.length - 1] ?? null,
+      min_age_at_posting: minAge,
+      max_age_at_posting: maxAge,
+      birthdate_precision: birthdatePrecision,
+      years,
+    };
+  },
+
   listMedia(params: MediaQueryParams): MediaListResponse {
     const state = loadState();
-    let items = [...state.media];
+    const performersById = new Map(state.performers.map((p) => [p.id, p]));
+    let items: MediaItem[] = state.media.map((m) => {
+      const perf = performersById.get(m.performer_id);
+      const rawBirth = perf?.metadata_json?.birthdate;
+      const performerBirthdate =
+        rawBirth != null && String(rawBirth).trim() ? String(rawBirth).trim() : null;
+      return {
+        ...m,
+        performer_birthdate: performerBirthdate,
+        posted_date_source:
+          m.posted_date_source ?? (m.original_posted_at ? 'sidecar' : null),
+      };
+    });
 
     if (!params.include_trashed) {
       items = items.filter((m) => !m.is_trashed);
@@ -714,7 +791,6 @@ export const previewStore = {
       items = items.filter((m) => m.rating >= params.min_rating!);
     }
     if (params.q && params.q.trim()) {
-      const performersById = new Map(state.performers.map((p) => [p.id, p]));
       items = items.filter((m) => matchesSearchQuery(m, params.q!, performersById));
     }
 

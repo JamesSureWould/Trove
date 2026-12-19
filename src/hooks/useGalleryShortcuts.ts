@@ -9,6 +9,7 @@ interface LightboxShortcutHandlers {
   onRate: (rating: number) => void;
   onFocusTagInput: () => void;
   onTrash: () => void;
+  onToggleAutoPlay?: () => void;
 }
 
 function isEditableElement(target: EventTarget | null): boolean {
@@ -31,6 +32,7 @@ export function useLightboxShortcuts({
   onRate,
   onFocusTagInput,
   onTrash,
+  onToggleAutoPlay,
 }: LightboxShortcutHandlers) {
   useEffect(() => {
     if (!enabled) return;
@@ -52,6 +54,9 @@ export function useLightboxShortcuts({
       } else if (event.key === 'ArrowRight') {
         event.preventDefault();
         onNext();
+      } else if (event.key.toLowerCase() === 'a' && onToggleAutoPlay) {
+        event.preventDefault();
+        onToggleAutoPlay();
       } else if (event.key.toLowerCase() === 'f') {
         event.preventDefault();
         onToggleFavorite();
@@ -76,6 +81,7 @@ export function useLightboxShortcuts({
     onNext,
     onPrev,
     onRate,
+    onToggleAutoPlay,
     onToggleFavorite,
     onTrash,
   ]);

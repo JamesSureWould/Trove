@@ -163,6 +163,9 @@ class MediaItem(Base):
     original_posted_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True, index=True
     )
+    posted_date_source: Mapped[Optional[str]] = mapped_column(
+        String(24), nullable=True, default=None, index=True
+    )
     rating: Mapped[int] = mapped_column(Integer, nullable=False, default=0, index=True)
     is_favorite: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
     is_trashed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
@@ -225,6 +228,8 @@ class ScrapeJob(Base):
     )
     items_downloaded: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     items_deduped: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    sync_mode: Mapped[Optional[str]] = mapped_column(String(16), nullable=True, default=None)
+    max_items: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, default=None)
     log_output: Mapped[str] = mapped_column(Text, nullable=False, default="")
     started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)

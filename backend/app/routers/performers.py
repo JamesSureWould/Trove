@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -16,10 +17,16 @@ from app.schemas import (
     PerformerCreate,
     PerformerListResponse,
     PerformerRead,
+    PerformerTimelineRead,
+    PerformerTimelineYearCount,
     PerformerUpdate,
     TrackedSourceCreate,
     TrackedSourceRead,
     TrackedSourceUpdate,
+)
+from app.services.verified_dates import (
+    compute_performer_age_span,
+    parse_birthdate_parts,
 )
 
 router = APIRouter(prefix="/api/performers", tags=["performers"])
@@ -171,6 +178,73 @@ async def get_performer(
             status_code=status.HTTP_404_NOT_FOUND, detail="Performer not found."
         )
     return await _serialize_performer(db, performer)
+
+
+@router.get("/{performer_id}/timeline", response_model=PerformerTimelineRead)
+async def get_performer_timeline(
+    performer_id: int,
+    db: AsyncSession = Depends(get_db),
+) -> PerformerTimelineRead:
+    performer = await db.get(Performer, performer_id)
+    if performer is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Performer not found."
+        )
+
+    total_items = (
+        await db.scalar(
+            select(func.count(MediaItem.id)).where(
+                MediaItem.performer_id == performer_id,
+                MediaItem.is_trashed.is_(False),
+            )
+        )
+        or 0
+    )
+
+    date_rows = (
+        await db.execute(
+            select(MediaItem.original_posted_at).where(
+                MediaItem.performer_id == performer_id,
+                MediaItem.is_trashed.is_(False),
+                MediaItem.original_posted_at.is_not(None),
+            )
+        )
+    ).scalars().all()
+
+    verified_dates = [dt for dt in date_rows if dt is not None]
+    year_counts = Counter(dt.year for dt in verified_dates)
+    years = [
+        PerformerTimelineYearCount(year=yr, count=cnt)
+        for yr, cnt in sorted(year_counts.items(), key=lambda pair: pair[0], reverse=True)
+    ]
+
+    earliest = min(verified_dates) if verified_dates else None
+    latest = max(verified_dates) if verified_dates else None
+
+    raw_birth = (performer.metadata_json or {}).get("birthdate")
+    birth_parts = parse_birthdate_parts(raw_birth)
+    birthdate_precision = None
+    if birth_parts is not None:
+        if birth_parts.month is not None and birth_parts.day is not None:
+            birthdate_precision = "day"
+        elif birth_parts.month is not None:
+            birthdate_precision = "month"
+        else:
+            birthdate_precision = "year"
+
+    min_age, max_age = compute_performer_age_span(birth_parts, verified_dates)
+
+    return PerformerTimelineRead(
+        performer_id=performer.id,
+        total_items=total_items,
+        verified_count=len(verified_dates),
+        earliest_posted_at=earliest,
+        latest_posted_at=latest,
+        min_age_at_posting=min_age,
+        max_age_at_posting=max_age,
+        birthdate_precision=birthdate_precision,
+        years=years,
+    )
 
 
 @router.patch("/{performer_id}", response_model=PerformerRead)

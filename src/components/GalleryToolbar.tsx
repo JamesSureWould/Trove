@@ -1,9 +1,11 @@
 import { KeyboardEvent, useMemo, useRef, useState } from 'react';
 import {
+  ChevronsDown,
   Heart,
   HelpCircle,
   Menu,
   PanelRight,
+  Pause,
   Search,
   SlidersHorizontal,
   X,
@@ -31,6 +33,9 @@ interface GalleryToolbarProps {
   activePerformerName: string | null;
   onClearPerformer: () => void;
   totalCount: number;
+  autoScrollOpen: boolean;
+  autoScrollPlaying: boolean;
+  onToggleAutoScroll: () => void;
 }
 
 const STATIC_OPERATORS = [
@@ -40,6 +45,12 @@ const STATIC_OPERATORS = [
   'platform:reddit',
   '-platform:reddit',
   '-sub:spam',
+  'year:2026',
+  'year:>=2024',
+  'age:23',
+  'age:20-24',
+  'has:date',
+  '-has:date',
   'rating:>=4',
   'rating:5',
   'is:favorite',
@@ -66,6 +77,9 @@ export function GalleryToolbar({
   activePerformerName,
   onClearPerformer,
   totalCount,
+  autoScrollOpen,
+  autoScrollPlaying,
+  onToggleAutoScroll,
 }: GalleryToolbarProps) {
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
@@ -284,13 +298,19 @@ export function GalleryToolbar({
                 platform:instagram <span className="font-sans text-zinc-500">primary or merged</span>
               </div>
               <div className="font-mono text-zinc-300">
+                year:2022 / 2020-2023 <span className="font-sans text-zinc-500">verified post year</span>
+              </div>
+              <div className="font-mono text-zinc-300">
+                age:23 / age:20-24 <span className="font-sans text-zinc-500">age at posting</span>
+              </div>
+              <div className="font-mono text-zinc-300">
+                has:date / -has:date <span className="font-sans text-zinc-500">verified date filter</span>
+              </div>
+              <div className="font-mono text-zinc-300">
                 sub:name / -sub:spam <span className="font-sans text-zinc-500">include/exclude sub</span>
               </div>
               <div className="font-mono text-zinc-300">
                 rating:&gt;=4 <span className="font-sans text-zinc-500">supports &gt;, &lt;, &lt;=, =</span>
-              </div>
-              <div className="font-mono text-zinc-300">
-                is:favorite / merged:true <span className="font-sans text-zinc-500">flags</span>
               </div>
               <div className="font-mono text-zinc-300">
                 -token <span className="font-sans text-zinc-500">negates any operator or tag</span>
@@ -398,8 +418,36 @@ export function GalleryToolbar({
         </select>
       </div>
 
-      {/* Count & Inspector Toggle */}
-      <div className="ml-auto flex items-center gap-3 shrink-0">
+      {/* Auto Scroll, Count & Inspector Toggle */}
+      <div className="ml-auto flex items-center gap-2.5 shrink-0">
+        <button
+          type="button"
+          onClick={onToggleAutoScroll}
+          aria-pressed={autoScrollOpen}
+          disabled={totalCount === 0}
+          title={
+            autoScrollOpen
+              ? 'Stop auto-scroll'
+              : 'Auto-scroll through gallery media'
+          }
+          className={`flex h-9 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
+            autoScrollPlaying
+              ? 'border-rose-500/60 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
+              : autoScrollOpen
+                ? 'border-zinc-700 bg-zinc-800 text-zinc-100 hover:bg-zinc-700'
+                : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700 hover:text-white'
+          }`}
+        >
+          {autoScrollPlaying ? (
+            <Pause className="h-3.5 w-3.5 text-rose-400" />
+          ) : (
+            <ChevronsDown className="h-3.5 w-3.5" />
+          )}
+          <span className="hidden lg:inline">
+            {autoScrollPlaying ? 'Scrolling' : 'Auto Scroll'}
+          </span>
+        </button>
+
         <span className="hidden xl:inline font-mono text-xs tabular-nums text-zinc-500 whitespace-nowrap">
           {totalCount} {totalCount === 1 ? 'item' : 'items'}
         </span>

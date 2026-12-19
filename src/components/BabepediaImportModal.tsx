@@ -15,10 +15,12 @@ import {
 } from 'lucide-react';
 import { isSafeHttpUrl } from '@/src/lib/format';
 import {
+  HIDDEN_STAT_KEYS,
   KNOWN_STAT_KEYS,
   PHYSICAL_STATS_FIELDS,
   PROFILE_CAREER_FIELDS,
   getSourceDisplayLabel,
+  normalizeStatForStorage,
 } from '@/src/lib/performerStats';
 import type {
   BabepediaImportPayload,
@@ -111,6 +113,7 @@ export function BabepediaImportModal({
     const nextKnown: Record<string, string> = {};
     const nextCustom: CustomStatRow[] = [];
     for (const [k, v] of Object.entries(preview.metadata_json ?? {})) {
+      if (HIDDEN_STAT_KEYS.has(k)) continue;
       if (KNOWN_STAT_KEYS.has(k)) {
         nextKnown[k] = v;
       } else {
@@ -193,13 +196,15 @@ export function BabepediaImportModal({
 
     const metadata_json: Record<string, string> = {};
     for (const [k, v] of Object.entries(knownStats)) {
-      const cleaned = v.trim();
+      if (HIDDEN_STAT_KEYS.has(k)) continue;
+      const cleaned = normalizeStatForStorage(k, v);
       if (cleaned) metadata_json[k] = cleaned;
     }
     for (const row of customStats) {
       const k = row.key.trim().toLowerCase().replace(/\s+/g, '_');
+      if (!k || HIDDEN_STAT_KEYS.has(k)) continue;
       const v = row.value.trim();
-      if (k && v) metadata_json[k] = v;
+      if (v) metadata_json[k] = v;
     }
 
     // Preserve any pending social link typed in the bottom quick-add bar

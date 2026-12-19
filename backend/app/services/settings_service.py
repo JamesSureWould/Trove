@@ -40,6 +40,7 @@ def _default_runtime_dict() -> Dict[str, Any]:
         "sleep_request_max": round(max(base_sleep + 2.5, 4.5), 2),
         "sleep_between_jobs_sec": 3.0,
         "max_concurrent_jobs": 1,
+        "default_sync_mode": "unlimited",
         "max_items_per_sync": 0,
         "auto_sync_enabled": False,
         "auto_sync_interval_minutes": 360,
@@ -58,7 +59,15 @@ async def get_runtime_settings(
 ) -> RuntimeSettingsRead:
     defaults = _default_runtime_dict()
     row = await db.get(AppSetting, RUNTIME_SETTINGS_KEY)
-    merged = {**defaults, **(row.value_json if row and isinstance(row.value_json, dict) else {})}
+    raw_saved = row.value_json if row and isinstance(row.value_json, dict) else {}
+    merged = {**defaults, **raw_saved}
+
+    # Backward compatibility: legacy databases with max_items_per_sync > 0 and no saved mode
+    if "default_sync_mode" not in raw_saved and int(merged.get("max_items_per_sync") or 0) > 0:
+        merged["default_sync_mode"] = "latest"
+    if merged.get("default_sync_mode") not in ("latest", "backfill", "unlimited"):
+        merged["default_sync_mode"] = "unlimited"
+
     if merged["sleep_request_max"] < merged["sleep_request_min"]:
         merged["sleep_request_max"] = merged["sleep_request_min"]
     return RuntimeSettingsRead(
@@ -82,6 +91,15 @@ async def update_runtime_settings(
         raise ValueError(
             "Maximum request sleep interval must be greater than or equal to minimum sleep interval."
         )
+
+    if data["default_sync_mode"] in ("latest", "backfill"):
+        limit_val = int(data.get("max_items_per_sync") or 0)
+        if limit_val <= 0:
+            if "max_items_per_sync" in updates:
+                raise ValueError(
+                    "Default item limit must be at least 1 when using Latest X or Backfill X mode."
+                )
+            data["max_items_per_sync"] = 30
 
     row = await db.get(AppSetting, RUNTIME_SETTINGS_KEY)
     if row is None:

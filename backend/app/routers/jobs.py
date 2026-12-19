@@ -18,9 +18,14 @@ from app.schemas import (
     ScrapeJobListResponse,
     ScrapeJobRead,
     ScrapeJobStatus,
+    SyncMode,
     SyncTriggerResponse,
 )
-from app.services.downloader import download_manager, serialize_scrape_job
+from app.services.downloader import (
+    download_manager,
+    format_sync_mode_label,
+    serialize_scrape_job,
+)
 from app.services.settings_service import get_runtime_settings
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
@@ -100,6 +105,16 @@ async def stream_jobs(request: Request) -> StreamingResponse:
     )
 
 
+def _describe_sync_override(
+    sync_mode: Optional[SyncMode], max_items: Optional[int]
+) -> Optional[str]:
+    if sync_mode is None and max_items is None:
+        return None
+    if sync_mode == "unlimited" or (sync_mode is None and max_items == 0):
+        return "Unlimited"
+    return format_sync_mode_label(sync_mode, max_items)
+
+
 @router.post(
     "/sync/source/{source_id}",
     response_model=SyncTriggerResponse,
@@ -107,17 +122,24 @@ async def stream_jobs(request: Request) -> StreamingResponse:
 )
 async def sync_source(
     source_id: int,
+    sync_mode: Optional[SyncMode] = Query(default=None),
+    max_items: Optional[int] = Query(default=None, ge=0, le=50000),
     db: AsyncSession = Depends(get_db),
 ) -> SyncTriggerResponse:
+    override_label = _describe_sync_override(sync_mode, max_items)
+    reason = f"Manual source sync ({override_label})" if override_label else "Manual source sync"
     try:
-        job = await download_manager.enqueue_source_sync(db, source_id, reason="Manual source sync")
+        job = await download_manager.enqueue_source_sync(
+            db, source_id, reason=reason, sync_mode=sync_mode, max_items=max_items
+        )
     except LookupError as err:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(err)) from err
 
+    mode_note = f" ({override_label})" if override_label else ""
     return SyncTriggerResponse(
         jobs=[job],
         skipped_sources=0,
-        message=f"Queued sync job #{job.id} for {job.source_handle or job.source_url or 'source'}.",
+        message=f"Queued sync job #{job.id} for {job.source_handle or job.source_url or 'source'}{mode_note}.",
     )
 
 
@@ -128,11 +150,17 @@ async def sync_source(
 )
 async def sync_performer(
     performer_id: int,
+    sync_mode: Optional[SyncMode] = Query(default=None),
+    max_items: Optional[int] = Query(default=None, ge=0, le=50000),
     db: AsyncSession = Depends(get_db),
 ) -> SyncTriggerResponse:
+    override_label = _describe_sync_override(sync_mode, max_items)
+    reason = (
+        f"Manual performer sync ({override_label})" if override_label else "Manual performer sync"
+    )
     try:
         jobs, skipped = await download_manager.enqueue_performer_sync(
-            db, performer_id, reason="Manual performer sync"
+            db, performer_id, reason=reason, sync_mode=sync_mode, max_items=max_items
         )
     except LookupError as err:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(err)) from err
@@ -143,10 +171,11 @@ async def sync_performer(
             detail="This performer has no active tracked social sources to sync.",
         )
 
+    mode_note = f" ({override_label} per source)" if override_label else ""
     return SyncTriggerResponse(
         jobs=jobs,
         skipped_sources=skipped,
-        message=f"Queued {len(jobs)} sync job(s).",
+        message=f"Queued {len(jobs)} sync job(s){mode_note}.",
     )
 
 
@@ -205,10 +234,14 @@ async def cancel_job(
 )
 async def retry_job(
     job_id: int,
+    sync_mode: Optional[SyncMode] = Query(default=None),
+    max_items: Optional[int] = Query(default=None, ge=0, le=50000),
     db: AsyncSession = Depends(get_db),
 ) -> ScrapeJobRead:
     try:
-        return await download_manager.retry_job(db, job_id)
+        return await download_manager.retry_job(
+            db, job_id, sync_mode=sync_mode, max_items=max_items
+        )
     except LookupError as err:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(err)) from err
     except ValueError as err:

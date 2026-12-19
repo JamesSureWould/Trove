@@ -16,6 +16,7 @@ import imagehash
 from PIL import Image, ImageOps
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.config import get_settings
 from app.database import AsyncSessionLocal
@@ -26,6 +27,10 @@ from app.models import (
     Performer,
     PlatformEnum,
     Tag,
+)
+from app.services.verified_dates import (
+    resolve_verified_posted_date,
+    should_upgrade_posted_date,
 )
 
 IMAGE_EXTENSIONS: frozenset[str] = frozenset(
@@ -401,10 +406,70 @@ async def run_local_scan(performer_folder: Optional[str] = None) -> ScanProgress
                     _scan_state.current_file = rel_path
 
                     try:
-                        existing_id = await db.scalar(
-                            select(MediaItem.id).where(MediaItem.file_path == rel_path)
-                        )
-                        if existing_id is not None:
+                        existing_item = (
+                            await db.execute(
+                                select(MediaItem)
+                                .options(selectinload(MediaItem.provenance))
+                                .where(MediaItem.file_path == rel_path)
+                            )
+                        ).scalar_one_or_none()
+                        if existing_item is not None:
+                            # Backfill verified posting date or source on already-indexed items
+                            if (
+                                existing_item.original_posted_at is None
+                                or existing_item.posted_date_source is None
+                            ):
+                                sidecar = await asyncio.to_thread(
+                                    _read_sidecar_metadata, abs_path
+                                )
+                                prov_post_id = next(
+                                    (p.post_id for p in existing_item.provenance if p.post_id),
+                                    None,
+                                )
+                                prov_posted_at = next(
+                                    (p.posted_at for p in existing_item.provenance if p.posted_at),
+                                    None,
+                                )
+                                eff_platform = (
+                                    existing_item.primary_platform
+                                    if existing_item.primary_platform != PlatformEnum.OTHER.value
+                                    else platform
+                                )
+                                verified_dt, verified_src = await resolve_verified_posted_date(
+                                    abs_path,
+                                    platform=eff_platform,
+                                    sidecar=sidecar,
+                                    post_id=prov_post_id,
+                                    is_video=(
+                                        existing_item.media_type == MediaTypeEnum.VIDEO.value
+                                    ),
+                                )
+                                if verified_dt is None and prov_posted_at is not None:
+                                    verified_dt = prov_posted_at
+                                    verified_src = "sidecar"
+
+                                changed = False
+                                if verified_dt is not None and should_upgrade_posted_date(
+                                    existing_item.original_posted_at,
+                                    existing_item.posted_date_source,
+                                    verified_dt,
+                                    verified_src,
+                                ):
+                                    existing_item.original_posted_at = verified_dt
+                                    existing_item.posted_date_source = verified_src
+                                    changed = True
+                                elif (
+                                    existing_item.original_posted_at is not None
+                                    and existing_item.posted_date_source is None
+                                ):
+                                    existing_item.posted_date_source = (
+                                        verified_src or "sidecar"
+                                    )
+                                    changed = True
+
+                                if changed:
+                                    await db.commit()
+
                             _scan_state.files_skipped += 1
                             continue
 
@@ -455,10 +520,11 @@ async def run_local_scan(performer_folder: Optional[str] = None) -> ScanProgress
                             _scan_state.thumbs_generated += 1
 
                         sidecar = await asyncio.to_thread(_read_sidecar_metadata, abs_path)
-                        posted_at = _parse_sidecar_datetime(
-                            sidecar.get("date")
-                            or sidecar.get("created_at")
-                            or sidecar.get("timestamp")
+                        posted_at, posted_date_source = await resolve_verified_posted_date(
+                            abs_path,
+                            platform=platform,
+                            sidecar=sidecar,
+                            is_video=is_video,
                         )
 
                         media_item = MediaItem(
@@ -478,6 +544,7 @@ async def run_local_scan(performer_folder: Optional[str] = None) -> ScanProgress
                             sha256=sha256,
                             phash=phash_val,
                             original_posted_at=posted_at,
+                            posted_date_source=posted_date_source,
                         )
 
                         platform_tag = await _get_or_create_tag(

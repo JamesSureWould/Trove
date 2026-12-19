@@ -16,14 +16,25 @@ import {
   Terminal,
   Trash2,
 } from 'lucide-react';
-import { formatDate, isSafeHttpUrl } from '@/src/lib/format';
+import {
+  SyncModeSelector,
+  type SyncModeChoice,
+  formatSyncModeLabel,
+  resolveSyncRunOptions,
+} from '@/src/components/SyncModeSelector';
+import { formatBytes, formatDate, formatEta, isSafeHttpUrl } from '@/src/lib/format';
 import { getSourceDisplayLabel } from '@/src/lib/performerStats';
+import { getPerformerHref, getSectionHref, isPlainLeftClick } from '@/src/lib/routes';
 import type {
   JobDiagnosticCode,
+  JobPhase,
+  JobTotalSource,
   Performer,
   ScrapeJob,
   ScrapeJobListResponse,
   ScrapeJobStatus,
+  SyncMode,
+  SyncRunOptions,
 } from '@/src/types/api';
 
 interface JobsViewProps {
@@ -31,12 +42,14 @@ interface JobsViewProps {
   performers: Performer[];
   isLoading: boolean;
   isSyncing: boolean;
+  defaultSyncMode?: SyncMode;
+  defaultMaxItemsPerSync?: number;
   onOpenMobileNav: () => void;
-  onSyncPerformer: (performerId: number) => Promise<void>;
-  onSyncSource: (sourceId: number) => Promise<void>;
+  onSyncPerformer: (performerId: number, options?: SyncRunOptions) => Promise<void>;
+  onSyncSource: (sourceId: number, options?: SyncRunOptions) => Promise<void>;
   onTriggerScheduledSync: () => Promise<void>;
   onCancelJob: (jobId: number) => void;
-  onRetryJob: (jobId: number) => void;
+  onRetryJob: (jobId: number, options?: SyncRunOptions) => void;
   onDeleteJob: (jobId: number) => void;
   onOpenSettings: () => void;
   onOpenPerformerProfile: (performerId: number) => void;
@@ -60,11 +73,91 @@ const STATUS_TABS: { id: 'all' | ScrapeJobStatus; label: string }[] = [
   { id: 'failed', label: 'Failed' },
 ];
 
+const PHASE_LABELS: Record<JobPhase, string> = {
+  queued: 'Waiting in queue',
+  starting: 'Starting worker…',
+  downloading: 'Downloading media',
+  ingesting: 'Ingesting & deduplicating',
+  completed: 'Completed',
+  failed: 'Stopped / Failed',
+};
+
+const TOTAL_SOURCE_LABELS: Record<JobTotalSource, string> = {
+  exact: 'exact count',
+  profile_estimate: 'est. from profile',
+  sync_limit: 'latest window',
+  backfill_target: 'backfill target',
+  ingest: 'staged files',
+};
+
+function getJobModeDisplay(job: ScrapeJob): {
+  mode: SyncMode | null;
+  label: string | null;
+  textClass: string;
+  badgeClass: string;
+} {
+  const effectiveMode: SyncMode | null =
+    job.sync_mode ?? (job.max_items != null && job.max_items > 0 ? 'latest' : null);
+  if (!effectiveMode) {
+    return {
+      mode: null,
+      label: null,
+      textClass: 'text-zinc-500',
+      badgeClass: 'border-zinc-800 bg-zinc-900 text-zinc-400',
+    };
+  }
+  const label = formatSyncModeLabel(effectiveMode, job.max_items);
+  if (effectiveMode === 'backfill') {
+    return {
+      mode: 'backfill',
+      label,
+      textClass: 'text-sky-300',
+      badgeClass: 'border-sky-500/35 bg-sky-500/10 text-sky-300',
+    };
+  }
+  if (effectiveMode === 'latest') {
+    return {
+      mode: 'latest',
+      label,
+      textClass: 'text-amber-300',
+      badgeClass: 'border-amber-500/35 bg-amber-500/10 text-amber-300',
+    };
+  }
+  return {
+    mode: 'unlimited',
+    label,
+    textClass: 'text-zinc-500',
+    badgeClass: 'border-zinc-800 bg-zinc-900 text-zinc-400',
+  };
+}
+
+function computeLiveElapsedSec(job: ScrapeJob, nowMs: number): number | null {
+  if (job.status === 'running' && job.started_at) {
+    const started = Date.parse(job.started_at);
+    if (Number.isFinite(started)) {
+      return Math.max(0, Math.floor((nowMs - started) / 1000));
+    }
+  }
+  if (job.progress?.elapsed_seconds != null) {
+    return job.progress.elapsed_seconds;
+  }
+  if (job.started_at && job.finished_at) {
+    const start = Date.parse(job.started_at);
+    const end = Date.parse(job.finished_at);
+    if (Number.isFinite(start) && Number.isFinite(end)) {
+      return Math.max(0, Math.floor((end - start) / 1000));
+    }
+  }
+  return null;
+}
+
 export function JobsView({
   jobsData,
   performers,
   isLoading,
   isSyncing,
+  defaultSyncMode = 'unlimited',
+  defaultMaxItemsPerSync = 0,
   onOpenMobileNav,
   onSyncPerformer,
   onSyncSource,
@@ -79,15 +172,31 @@ export function JobsView({
   const [selectedJobId, setSelectedJobId] = useState<number | null>(null);
   const [quickPerformerId, setQuickPerformerId] = useState<string>('');
   const [quickSourceId, setQuickSourceId] = useState<string>('');
+  const [syncModeChoice, setSyncModeChoice] = useState<SyncModeChoice>('default');
+  const [countPreset, setCountPreset] = useState<string>('30');
+  const [customCount, setCustomCount] = useState<string>('30');
   const [actionFeedback, setActionFeedback] = useState<{
     type: 'info' | 'error';
     text: string;
   } | null>(null);
   const [copiedLog, setCopiedLog] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
   const allJobs = jobsData?.items ?? [];
+  const hasRunningJobs = (jobsData?.running_count ?? 0) > 0;
+  const totalRemainingJobs = (jobsData?.running_count ?? 0) + (jobsData?.queued_count ?? 0);
+
+  // Tick elapsed timer once per second while any job is running
+  useEffect(() => {
+    if (!hasRunningJobs) return;
+    setNowMs(Date.now());
+    const intervalId = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(intervalId);
+  }, [hasRunningJobs]);
 
   const filteredJobs = useMemo(() => {
     if (statusFilter === 'all') return allJobs;
@@ -126,11 +235,15 @@ export function JobsView({
   const handleQuickSyncPerformer = async () => {
     if (!selectedQuickPerformer) return;
     setActionFeedback(null);
+    const options = resolveSyncRunOptions(syncModeChoice, countPreset, customCount);
     try {
-      await onSyncPerformer(selectedQuickPerformer.id);
+      await onSyncPerformer(selectedQuickPerformer.id, options);
+      const modeNote = options
+        ? ` (${formatSyncModeLabel(options.syncMode, options.maxItems)} per source)`
+        : '';
       setActionFeedback({
         type: 'info',
-        text: `Queued active sources for ${selectedQuickPerformer.name}.`,
+        text: `Queued active sources for ${selectedQuickPerformer.name}${modeNote}.`,
       });
     } catch (err) {
       setActionFeedback({
@@ -144,11 +257,15 @@ export function JobsView({
     const sourceNum = Number(quickSourceId);
     if (!Number.isFinite(sourceNum) || sourceNum <= 0) return;
     setActionFeedback(null);
+    const options = resolveSyncRunOptions(syncModeChoice, countPreset, customCount);
     try {
-      await onSyncSource(sourceNum);
+      await onSyncSource(sourceNum, options);
+      const modeNote = options
+        ? ` (${formatSyncModeLabel(options.syncMode, options.maxItems)})`
+        : '';
       setActionFeedback({
         type: 'info',
-        text: 'Queued single-source gallery-dl sync.',
+        text: `Queued single-source gallery-dl sync${modeNote}.`,
       });
     } catch (err) {
       setActionFeedback({
@@ -191,11 +308,21 @@ export function JobsView({
             Jobs &amp; Logs
           </h1>
           <div className="hidden md:flex items-center gap-2 text-xs font-mono tabular-nums text-zinc-500">
-            <span>{jobsData?.running_count ?? 0} running</span>
+            <span className={hasRunningJobs ? 'text-sky-400' : ''}>
+              {jobsData?.running_count ?? 0} running
+            </span>
             <span aria-hidden="true" className="text-zinc-700">
               ·
             </span>
             <span>{jobsData?.queued_count ?? 0} queued</span>
+            {totalRemainingJobs > 1 && (
+              <>
+                <span aria-hidden="true" className="text-zinc-700">
+                  ·
+                </span>
+                <span className="text-zinc-300">{totalRemainingJobs} jobs left</span>
+              </>
+            )}
             <span aria-hidden="true" className="text-zinc-700">
               ·
             </span>
@@ -218,14 +345,18 @@ export function JobsView({
             <span>Run Auto-Sync</span>
           </button>
 
-          <button
-            type="button"
-            onClick={onOpenSettings}
+          <a
+            href="/settings"
+            onClick={(e) => {
+              if (!isPlainLeftClick(e)) return;
+              e.preventDefault();
+              onOpenSettings();
+            }}
             className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-white transition-colors whitespace-nowrap"
           >
             <Settings className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Cookies &amp; Limits</span>
-          </button>
+          </a>
         </div>
       </header>
 
@@ -290,6 +421,19 @@ export function JobsView({
               </button>
             </>
           )}
+
+          {/* Per-Run Sync Mode & Count Selector */}
+          <SyncModeSelector
+            modeChoice={syncModeChoice}
+            countPreset={countPreset}
+            customCount={customCount}
+            defaultSyncMode={defaultSyncMode}
+            defaultMaxItemsPerSync={defaultMaxItemsPerSync}
+            onModeChange={setSyncModeChoice}
+            onCountPresetChange={setCountPreset}
+            onCustomCountChange={setCustomCount}
+            ariaLabel="Sync mode for this run"
+          />
 
           {jobsData?.scheduler_enabled && jobsData.next_auto_sync_at && (
             <span className="ml-auto hidden xl:inline-flex items-center gap-1.5 font-mono text-[11px] text-zinc-500">
@@ -447,18 +591,90 @@ export function JobsView({
                       </div>
                     </div>
 
-                    <div className="mt-2.5 flex items-center justify-between gap-2 text-[11px]">
-                      <div className="flex items-center gap-2 font-mono tabular-nums text-zinc-500">
-                        <span>{job.items_downloaded} staged</span>
-                        <span aria-hidden="true" className="text-zinc-700">
-                          ·
-                        </span>
-                        <span>{job.items_deduped} skipped</span>
+                    {(() => {
+                      const modeDisplay = getJobModeDisplay(job);
+                      const isBackfillDownloading =
+                        job.progress?.phase !== 'ingesting' &&
+                        (job.progress?.total_source === 'backfill_target' ||
+                          job.sync_mode === 'backfill');
+                      return (
+                        <>
+                          <div className="mt-2.5 flex items-center justify-between gap-2 text-[11px]">
+                            <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums text-zinc-500">
+                              <span>{job.items_downloaded} staged</span>
+                              <span aria-hidden="true" className="text-zinc-700">
+                                ·
+                              </span>
+                              <span>{job.items_deduped} skipped</span>
+                              {modeDisplay.label && (
+                                <>
+                                  <span aria-hidden="true" className="text-zinc-700">
+                                    ·
+                                  </span>
+                                  <span className={modeDisplay.textClass}>
+                                    {modeDisplay.label}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                            <span className="text-zinc-500 shrink-0">
+                              {formatDate(job.finished_at ?? job.started_at ?? job.created_at)}
+                            </span>
+                          </div>
+
+                          {job.status === 'running' && (
+                            <div className="mt-2.5 space-y-1.5">
+                              <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                                {job.progress?.progress_percent != null ? (
+                                  <div
+                                    className={`h-full rounded-full transition-all duration-300 ${
+                                      job.progress.phase === 'ingesting'
+                                        ? 'bg-emerald-500'
+                                        : 'bg-sky-500'
+                                    }`}
+                                    style={{
+                                      width: `${Math.max(2, Math.min(100, job.progress.progress_percent))}%`,
+                                    }}
+                                  />
+                                ) : (
+                                  <div className="h-full w-1/3 animate-pulse rounded-full bg-sky-500/80" />
+                                )}
+                              </div>
+                              <div className="flex items-center justify-between gap-2 font-mono text-[10px] tabular-nums text-zinc-400">
+                                <span className="truncate">
+                                  {job.progress?.phase === 'ingesting'
+                                    ? 'Ingesting'
+                                    : isBackfillDownloading
+                                      ? 'Backfilling'
+                                      : 'Downloading'}
+                                  {job.progress?.items_total != null
+                                    ? ` · ${job.progress.items_processed}/${job.progress.items_total}${isBackfillDownloading ? ' new' : ''} (${Math.round(job.progress.progress_percent ?? 0)}%)`
+                                    : ` · ${job.progress?.items_processed ?? job.items_downloaded + job.items_deduped} processed`}
+                                </span>
+                                <span className="shrink-0 text-sky-300">
+                                  {job.progress?.items_remaining != null
+                                    ? `${job.progress.items_remaining}${isBackfillDownloading ? ' new' : ''} left${
+                                        job.progress.eta_seconds != null
+                                          ? ` · ~${formatEta(job.progress.eta_seconds)}`
+                                          : ''
+                                      }`
+                                    : job.progress?.bytes_downloaded
+                                      ? formatBytes(job.progress.bytes_downloaded)
+                                      : formatEta(computeLiveElapsedSec(job, nowMs))}
+                                </span>
+                              </div>
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
+
+                    {job.status === 'queued' && job.progress?.queue_position != null && (
+                      <div className="mt-2 font-mono text-[10px] tabular-nums text-amber-300/90">
+                        Queued #{job.progress.queue_position}
+                        {job.progress.queue_total != null ? ` of ${job.progress.queue_total}` : ''}
                       </div>
-                      <span className="text-zinc-500 shrink-0">
-                        {formatDate(job.finished_at ?? job.started_at ?? job.created_at)}
-                      </span>
-                    </div>
+                    )}
 
                     {job.diagnostic_code && (
                       <div className="mt-2 flex items-center gap-1.5 text-[11px] text-rose-300">
@@ -497,13 +713,17 @@ export function JobsView({
                       <span className="font-mono text-xs tabular-nums text-zinc-500">
                         Job #{selectedJob.id}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => onOpenPerformerProfile(selectedJob.performer_id)}
+                      <a
+                        href={getPerformerHref(selectedJob.performer_id)}
+                        onClick={(e) => {
+                          if (!isPlainLeftClick(e)) return;
+                          e.preventDefault();
+                          onOpenPerformerProfile(selectedJob.performer_id);
+                        }}
                         className="text-sm font-semibold text-zinc-100 hover:text-rose-400 transition-colors"
                       >
                         {selectedJob.performer_name ?? `Performer #${selectedJob.performer_id}`}
-                      </button>
+                      </a>
                       {selectedJob.source_platform && (
                         <>
                           <span aria-hidden="true" className="text-zinc-700">
@@ -517,6 +737,17 @@ export function JobsView({
                           </span>
                         </>
                       )}
+                      {(() => {
+                        const modeInfo = getJobModeDisplay(selectedJob);
+                        if (!modeInfo.label) return null;
+                        return (
+                          <span
+                            className={`inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium ${modeInfo.badgeClass}`}
+                          >
+                            {modeInfo.label}
+                          </span>
+                        );
+                      })()}
                     </div>
 
                     {selectedJob.source_url && isSafeHttpUrl(selectedJob.source_url) && (
@@ -533,7 +764,7 @@ export function JobsView({
                   </div>
 
                   {/* Job Actions */}
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
                     {(selectedJob.status === 'queued' ||
                       selectedJob.status === 'running') && (
                       <button
@@ -549,14 +780,56 @@ export function JobsView({
                     {(selectedJob.status === 'failed' ||
                       selectedJob.status === 'completed') &&
                       selectedJob.source_id != null && (
-                        <button
-                          type="button"
-                          onClick={() => onRetryJob(selectedJob.id)}
-                          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 text-xs font-medium text-zinc-200 hover:bg-zinc-800 transition-colors"
-                        >
-                          <RotateCcw className="h-3.5 w-3.5" />
-                          <span>Retry</span>
-                        </button>
+                        <>
+                          {selectedJob.max_items != null &&
+                            selectedJob.max_items > 0 &&
+                            selectedJob.sync_mode !== 'unlimited' && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onRetryJob(selectedJob.id, {
+                                      syncMode: 'backfill',
+                                      maxItems: selectedJob.max_items,
+                                    })
+                                  }
+                                  title={`Skip already-archived posts and download the next ${selectedJob.max_items} unseen items`}
+                                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition-colors whitespace-nowrap"
+                                >
+                                  <Play className="h-3 w-3" />
+                                  <span>Backfill Next {selectedJob.max_items}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onRetryJob(selectedJob.id, {
+                                      syncMode: 'unlimited',
+                                      maxItems: 0,
+                                    })
+                                  }
+                                  title="Continue syncing all remaining items without any cap"
+                                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 text-xs font-medium text-emerald-200 hover:bg-emerald-500/20 transition-colors whitespace-nowrap"
+                                >
+                                  <Play className="h-3 w-3" />
+                                  <span>Run Full Sync</span>
+                                </button>
+                              </>
+                            )}
+                          <button
+                            type="button"
+                            onClick={() => onRetryJob(selectedJob.id)}
+                            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 text-xs font-medium text-zinc-200 hover:bg-zinc-800 transition-colors whitespace-nowrap"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            <span>
+                              {selectedJob.max_items != null &&
+                              selectedJob.max_items > 0 &&
+                              selectedJob.sync_mode !== 'unlimited'
+                                ? `Retry (${formatSyncModeLabel(selectedJob.sync_mode, selectedJob.max_items)})`
+                                : 'Retry'}
+                            </span>
+                          </button>
+                        </>
                       )}
 
                     {selectedJob.status !== 'running' && (
@@ -571,6 +844,189 @@ export function JobsView({
                     )}
                   </div>
                 </div>
+
+                {/* Live Progress & Remaining Tracker */}
+                {(() => {
+                  const prog = selectedJob.progress;
+                  const isRunning = selectedJob.status === 'running';
+                  const isQueued = selectedJob.status === 'queued';
+                  const isCompleted = selectedJob.status === 'completed';
+                  const elapsedSec = computeLiveElapsedSec(selectedJob, nowMs);
+
+                  if (!isRunning && !isQueued && !isCompleted) return null;
+
+                  const phase: JobPhase =
+                    prog?.phase ??
+                    (isCompleted ? 'completed' : isQueued ? 'queued' : 'downloading');
+                  const isBackfillMode =
+                    (prog?.sync_mode ?? selectedJob.sync_mode) === 'backfill' ||
+                    prog?.total_source === 'backfill_target';
+                  const isBackfillDownloading = isBackfillMode && phase !== 'ingesting';
+                  const processed =
+                    prog?.items_processed ??
+                    (isBackfillMode
+                      ? selectedJob.items_downloaded
+                      : selectedJob.items_downloaded + selectedJob.items_deduped);
+                  const total = prog?.items_total ?? null;
+                  const remaining =
+                    prog?.items_remaining ?? (total != null ? Math.max(0, total - processed) : null);
+                  const pct =
+                    prog?.progress_percent ??
+                    (isCompleted ? 100 : total && total > 0 ? Math.min(100, (processed / total) * 100) : null);
+                  const isEstimate =
+                    prog?.total_source === 'profile_estimate' || prog?.total_source === 'sync_limit';
+
+                  return (
+                    <div className="rounded-lg border border-zinc-800/90 bg-zinc-950/70 p-3.5 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          {isRunning && (
+                            <Loader2
+                              className={`h-3.5 w-3.5 shrink-0 animate-spin ${
+                                phase === 'ingesting' ? 'text-emerald-400' : 'text-sky-400'
+                              }`}
+                            />
+                          )}
+                          {isQueued && <Clock className="h-3.5 w-3.5 shrink-0 text-amber-300" />}
+                          {isCompleted && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />}
+                          <span className="text-xs font-medium text-zinc-100">
+                            {isQueued && prog?.queue_position != null
+                              ? `Queued #${prog.queue_position}${
+                                  prog.queue_total != null ? ` of ${prog.queue_total}` : ''
+                                }`
+                              : isBackfillDownloading && phase === 'downloading'
+                                ? 'Backfilling unseen media'
+                                : PHASE_LABELS[phase]}
+                          </span>
+                          {prog?.total_source && !isCompleted && (
+                            <span className="font-mono text-[10px] text-zinc-500">
+                              ({TOTAL_SOURCE_LABELS[prog.total_source]})
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2.5 font-mono text-xs tabular-nums">
+                          {isRunning && remaining != null && (
+                            <span className="font-semibold text-zinc-100">
+                              {isEstimate ? '~' : ''}
+                              {remaining}
+                              {isBackfillDownloading ? ' new' : ''} left
+                            </span>
+                          )}
+                          {isRunning && prog?.eta_seconds != null && (
+                            <span className="text-sky-300">
+                              ~{formatEta(prog.eta_seconds)} remaining
+                            </span>
+                          )}
+                          {pct != null && (
+                            <span
+                              className={`font-semibold ${
+                                isCompleted || phase === 'ingesting'
+                                  ? 'text-emerald-400'
+                                  : 'text-sky-400'
+                              }`}
+                            >
+                              {Math.round(pct)}%
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Progress Bar */}
+                      <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-800/90">
+                        {pct != null ? (
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${
+                              isCompleted || phase === 'ingesting'
+                                ? 'bg-emerald-500'
+                                : 'bg-sky-500'
+                            }`}
+                            style={{ width: `${Math.max(isRunning ? 2 : 0, Math.min(100, pct))}%` }}
+                          />
+                        ) : isRunning ? (
+                          <div className="h-full w-2/5 animate-pulse rounded-full bg-sky-500/75" />
+                        ) : (
+                          <div className="h-full w-0 rounded-full bg-amber-400" />
+                        )}
+                      </div>
+
+                      {/* Detailed Remaining / ETA / Throughput Strip */}
+                      <dl className="grid grid-cols-2 gap-3 pt-0.5 text-[11px] sm:grid-cols-4">
+                        <div>
+                          <dt className="text-zinc-500">
+                            {isBackfillDownloading ? 'New Downloaded' : 'Progress'}
+                          </dt>
+                          <dd className="mt-0.5 font-mono tabular-nums text-zinc-200">
+                            {total != null
+                              ? `${processed} / ${isEstimate ? '~' : ''}${total}${isBackfillDownloading ? ' new' : ''}`
+                              : `${processed} item${processed === 1 ? '' : 's'}`}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-zinc-500">Remaining</dt>
+                          <dd className="mt-0.5 font-mono tabular-nums text-zinc-100">
+                            {isCompleted
+                              ? '0 left'
+                              : isQueued
+                                ? prog?.queue_position != null
+                                  ? `#${prog.queue_position} in queue`
+                                  : 'Waiting'
+                                : remaining != null
+                                  ? `${isEstimate ? '~' : ''}${remaining}${isBackfillDownloading ? ' new' : ''} item${remaining === 1 ? '' : 's'}`
+                                  : 'Unknown total'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-zinc-500">Time Left / Speed</dt>
+                          <dd className="mt-0.5 font-mono tabular-nums text-zinc-200">
+                            {isCompleted
+                              ? 'Done'
+                              : prog?.eta_seconds != null
+                                ? `~${formatEta(prog.eta_seconds)}${
+                                    prog.rate_per_min != null ? ` · ${prog.rate_per_min}/m` : ''
+                                  }`
+                                : prog?.rate_per_min != null
+                                  ? `${prog.rate_per_min} / min`
+                                  : isRunning
+                                    ? 'Calculating…'
+                                    : '—'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-zinc-500">Elapsed / Data</dt>
+                          <dd className="mt-0.5 font-mono tabular-nums text-zinc-300">
+                            {elapsedSec != null ? formatEta(elapsedSec) : '—'}
+                            {prog?.bytes_downloaded ? ` · ${formatBytes(prog.bytes_downloaded)}` : ''}
+                          </dd>
+                        </div>
+                      </dl>
+
+                      {/* Current active file or status note */}
+                      {(prog?.current_item ||
+                        (isBackfillMode && selectedJob.items_deduped > 0) ||
+                        (prog?.archive_existing_count != null && prog.archive_existing_count > 0 && isRunning)) && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/70 pt-2 text-[11px]">
+                          {prog?.current_item && (
+                            <p className="truncate font-mono text-zinc-400">
+                              <span className="text-zinc-500">Current: </span>
+                              {prog.current_item}
+                            </p>
+                          )}
+                          <div className="flex items-center gap-3 font-mono text-[10px] tabular-nums text-zinc-500 shrink-0">
+                            {isBackfillMode && selectedJob.items_deduped > 0 && (
+                              <span className="text-zinc-400">
+                                {selectedJob.items_deduped} archived skipped
+                              </span>
+                            )}
+                            {prog?.archive_existing_count != null && prog.archive_existing_count > 0 && (
+                              <span>{prog.archive_existing_count} already in archive</span>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* Key Metrics Strip */}
                 <dl className="grid grid-cols-2 gap-3 pt-1 text-xs sm:grid-cols-4">
@@ -587,9 +1043,9 @@ export function JobsView({
                     </dd>
                   </div>
                   <div>
-                    <dt className="text-[11px] text-zinc-500">Staging Folder</dt>
+                    <dt className="text-[11px] text-zinc-500">Download Folder</dt>
                     <dd className="mt-0.5 truncate font-mono text-[11px] text-zinc-300">
-                      {selectedJob.staging_path ?? `/config/staging/${selectedJob.id}`}
+                      {selectedJob.staging_path ?? `/downloads/${selectedJob.id}`}
                     </dd>
                   </div>
                   <div>
@@ -620,9 +1076,13 @@ export function JobsView({
                     {(selectedJob.diagnostic_code === 'expired_cookies' ||
                       selectedJob.diagnostic_code === 'auth_required' ||
                       selectedJob.diagnostic_code === 'rate_limited') && (
-                      <button
-                        type="button"
-                        onClick={onOpenSettings}
+                      <a
+                        href={getSectionHref('settings')}
+                        onClick={(e) => {
+                          if (!isPlainLeftClick(e)) return;
+                          e.preventDefault();
+                          onOpenSettings();
+                        }}
                         className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-rose-400/40 bg-rose-950/60 px-3 text-xs font-medium text-rose-100 hover:bg-rose-900/60 transition-colors whitespace-nowrap shrink-0"
                       >
                         <Settings className="h-3.5 w-3.5" />
@@ -631,7 +1091,7 @@ export function JobsView({
                             ? 'Adjust Sleep Limits'
                             : 'Update Cookies'}
                         </span>
-                      </button>
+                      </a>
                     )}
                   </div>
                 )}

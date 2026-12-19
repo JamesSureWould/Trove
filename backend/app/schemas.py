@@ -12,6 +12,7 @@ PlatformType = Literal["instagram", "tiktok", "twitter", "reddit", "other"]
 CookieScope = Literal["global", "instagram", "tiktok", "twitter", "reddit", "other"]
 MediaType = Literal["image", "video"]
 ScrapeJobStatus = Literal["queued", "running", "completed", "failed"]
+SyncMode = Literal["latest", "backfill", "unlimited"]
 JobDiagnosticCode = Literal[
     "expired_cookies",
     "rate_limited",
@@ -141,6 +142,23 @@ class PerformerListResponse(BaseModel):
     page_size: int
 
 
+class PerformerTimelineYearCount(BaseModel):
+    year: int
+    count: int
+
+
+class PerformerTimelineRead(BaseModel):
+    performer_id: int
+    total_items: int
+    verified_count: int
+    earliest_posted_at: Optional[datetime] = None
+    latest_posted_at: Optional[datetime] = None
+    min_age_at_posting: Optional[int] = None
+    max_age_at_posting: Optional[int] = None
+    birthdate_precision: Optional[Literal["day", "month", "year"]] = None
+    years: List[PerformerTimelineYearCount] = Field(default_factory=list)
+
+
 # ==============================================================================
 # Tags & Provenance
 # ==============================================================================
@@ -187,6 +205,9 @@ class MediaProvenanceRead(BaseModel):
 # ==============================================================================
 
 
+PostedDateSource = Literal["sidecar", "platform_id", "exif"]
+
+
 class MediaItemRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -194,6 +215,7 @@ class MediaItemRead(BaseModel):
     performer_id: int
     performer_name: Optional[str] = None
     performer_slug: Optional[str] = None
+    performer_birthdate: Optional[str] = None
     file_path: str
     thumb_path: Optional[str] = None
     media_url: str
@@ -207,6 +229,7 @@ class MediaItemRead(BaseModel):
     sha256: str
     phash: Optional[str] = None
     original_posted_at: Optional[datetime] = None
+    posted_date_source: Optional[PostedDateSource] = None
     rating: int
     is_favorite: bool
     is_trashed: bool
@@ -234,6 +257,35 @@ class MediaListResponse(BaseModel):
 # ==============================================================================
 
 
+JobPhase = Literal[
+    "queued",
+    "starting",
+    "downloading",
+    "ingesting",
+    "completed",
+    "failed",
+]
+JobTotalSource = Literal["exact", "profile_estimate", "sync_limit", "backfill_target", "ingest"]
+
+
+class JobProgressRead(BaseModel):
+    phase: JobPhase = "queued"
+    sync_mode: Optional[SyncMode] = None
+    items_processed: int = 0
+    items_total: Optional[int] = None
+    items_remaining: Optional[int] = None
+    total_source: Optional[JobTotalSource] = None
+    progress_percent: Optional[float] = None
+    rate_per_min: Optional[float] = None
+    eta_seconds: Optional[int] = None
+    elapsed_seconds: Optional[int] = None
+    bytes_downloaded: int = 0
+    archive_existing_count: Optional[int] = None
+    current_item: Optional[str] = None
+    queue_position: Optional[int] = None
+    queue_total: Optional[int] = None
+
+
 class ScrapeJobRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -247,11 +299,14 @@ class ScrapeJobRead(BaseModel):
     status: ScrapeJobStatus
     items_downloaded: int
     items_deduped: int
+    sync_mode: Optional[SyncMode] = None
+    max_items: Optional[int] = None
     log_output: str
     staging_path: Optional[str] = None
     diagnostic_code: Optional[JobDiagnosticCode] = None
     diagnostic_hint: Optional[str] = None
     progress_message: Optional[str] = None
+    progress: Optional[JobProgressRead] = None
     started_at: Optional[datetime] = None
     finished_at: Optional[datetime] = None
     created_at: datetime
@@ -280,6 +335,7 @@ class HealthResponse(BaseModel):
     version: str
     config_dir: str
     media_dir: str
+    downloads_dir: str = "/downloads"
     database_wal: bool
     global_phash_dedup: bool
     phash_threshold: int
@@ -453,7 +509,8 @@ class RuntimeSettingsRead(BaseModel):
     sleep_request_max: float = Field(default=4.5, ge=0.0, le=120.0)
     sleep_between_jobs_sec: float = Field(default=3.0, ge=0.0, le=300.0)
     max_concurrent_jobs: int = Field(default=1, ge=1, le=4)
-    max_items_per_sync: int = Field(default=0, ge=0, le=5000)
+    default_sync_mode: SyncMode = "unlimited"
+    max_items_per_sync: int = Field(default=0, ge=0, le=50000)
     auto_sync_enabled: bool = False
     auto_sync_interval_minutes: int = Field(default=360, ge=15, le=43200)
     global_phash_dedup: bool = False
@@ -467,7 +524,8 @@ class RuntimeSettingsUpdate(BaseModel):
     sleep_request_max: Optional[float] = Field(default=None, ge=0.0, le=120.0)
     sleep_between_jobs_sec: Optional[float] = Field(default=None, ge=0.0, le=300.0)
     max_concurrent_jobs: Optional[int] = Field(default=None, ge=1, le=4)
-    max_items_per_sync: Optional[int] = Field(default=None, ge=0, le=5000)
+    default_sync_mode: Optional[SyncMode] = None
+    max_items_per_sync: Optional[int] = Field(default=None, ge=0, le=50000)
     auto_sync_enabled: Optional[bool] = None
     auto_sync_interval_minutes: Optional[int] = Field(default=None, ge=15, le=43200)
     global_phash_dedup: Optional[bool] = None

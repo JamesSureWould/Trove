@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 import ipaddress
+import json
 import re
 import shutil
+import signal
 import socket
+import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -19,7 +24,14 @@ from sqlalchemy.orm import selectinload
 from app.config import get_settings
 from app.database import AsyncSessionLocal
 from app.models import Performer, ScrapeJob, ScrapeJobStatusEnum, TrackedSource, utcnow
-from app.schemas import JobDiagnosticCode, ScrapeJobRead
+from app.schemas import (
+    JobDiagnosticCode,
+    JobPhase,
+    JobProgressRead,
+    JobTotalSource,
+    ScrapeJobRead,
+    SyncMode,
+)
 from app.services.ingest import ingest_staging_job, sanitize_fs_name
 from app.services.settings_service import (
     get_runtime_settings,
@@ -181,6 +193,327 @@ def analyze_job_diagnostics(
     return None, None
 
 
+_SLEEP_LOG_RE = re.compile(r"sleeping\s+([0-9]+(?:\.[0-9]+)?)\s*s", re.IGNORECASE)
+_COUNT_OF_RE = re.compile(r"\[(\d+)\s*/\s*(\d+)\]")
+_PROFILE_CATEGORIES = frozenset({"instagram", "twitter", "tiktok", "reddit"})
+_SINGLE_POST_SUBCATEGORIES = frozenset(
+    {"post", "reel", "story", "tweet", "submission", "gallery", "album", "folder", "thread"}
+)
+
+
+def _positive_int(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value > 0:
+        return value
+    if isinstance(value, str) and value.isdigit():
+        parsed = int(value)
+        return parsed if parsed > 0 else None
+    return None
+
+
+def _count_archive_entries(archive_path: Path) -> Optional[int]:
+    """Read how many items are already recorded in a source's gallery-dl archive DB."""
+    if not archive_path.is_file():
+        return 0
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(f"file:{archive_path}?mode=ro", uri=True, timeout=1.5)
+        cur = conn.execute("SELECT COUNT(*) FROM archive")
+        row = cur.fetchone()
+        return int(row[0]) if row and row[0] is not None else 0
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _measure_staging_bytes(staging_dir: Path, tmp_dir: Optional[Path] = None) -> int:
+    total = 0
+    if staging_dir.is_dir():
+        try:
+            for path in staging_dir.rglob("*"):
+                if path.is_file():
+                    try:
+                        total += path.stat().st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    if tmp_dir is not None and tmp_dir.is_dir():
+        try:
+            for path in tmp_dir.iterdir():
+                if path.is_file() and path.suffix.lower() == ".part":
+                    try:
+                        total += path.stat().st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return total
+
+
+def _extract_total_from_sidecar(
+    sidecar_path: Path, source_platform: str
+) -> Tuple[Optional[int], Optional[JobTotalSource]]:
+    """Inspect a gallery-dl .json sidecar to detect exact gallery size or profile media count."""
+    try:
+        if not sidecar_path.is_file() or sidecar_path.stat().st_size > 2_000_000:
+            return None, None
+        raw = json.loads(sidecar_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return None, None
+
+    if not isinstance(raw, dict):
+        return None, None
+
+    category = str(raw.get("category") or source_platform or "").strip().lower()
+    subcategory = str(raw.get("subcategory") or "").strip().lower()
+    user_obj = raw.get("user") if isinstance(raw.get("user"), dict) else {}
+    author_obj = raw.get("author") if isinstance(raw.get("author"), dict) else {}
+    owner_obj = raw.get("owner") if isinstance(raw.get("owner"), dict) else {}
+    author_stats = raw.get("authorStats") if isinstance(raw.get("authorStats"), dict) else {}
+
+    # Single-post / single-album subcategories have an exact item count
+    if category not in _PROFILE_CATEGORIES or subcategory in _SINGLE_POST_SUBCATEGORIES:
+        for key in ("count", "total", "file_count", "num_files", "image_count"):
+            val = _positive_int(raw.get(key))
+            if val is not None:
+                return val, "exact"
+
+    # Profile feeds expose total account posts/media as an estimate
+    if category == "instagram":
+        for candidate in (
+            user_obj.get("media_count"),
+            owner_obj.get("media_count"),
+            (raw.get("edge_owner_to_timeline_media") or {}).get("count")
+            if isinstance(raw.get("edge_owner_to_timeline_media"), dict)
+            else None,
+            raw.get("media_count"),
+        ):
+            val = _positive_int(candidate)
+            if val is not None:
+                return val, "profile_estimate"
+
+    if category in ("twitter", "x"):
+        for candidate in (
+            user_obj.get("media_count"),
+            author_obj.get("media_count"),
+            user_obj.get("statuses_count"),
+            author_obj.get("statuses_count"),
+        ):
+            val = _positive_int(candidate)
+            if val is not None:
+                return val, "profile_estimate"
+
+    if category == "tiktok":
+        for candidate in (
+            author_stats.get("videoCount"),
+            user_obj.get("videoCount"),
+            (raw.get("stats") or {}).get("videoCount")
+            if isinstance(raw.get("stats"), dict)
+            else None,
+        ):
+            val = _positive_int(candidate)
+            if val is not None:
+                return val, "profile_estimate"
+
+    return None, None
+
+
+def _normalize_sync_mode(value: Optional[str]) -> Optional[SyncMode]:
+    if value in ("latest", "backfill", "unlimited"):
+        return value  # type: ignore[return-value]
+    return None
+
+
+def _resolve_effective_sync(
+    job_mode: Optional[str],
+    job_max_items: Optional[int],
+    runtime_mode: SyncMode,
+    runtime_max_items: int,
+) -> Tuple[SyncMode, int, bool]:
+    """
+    Resolve effective (sync_mode, limit, is_override) for a job execution.
+    Limit is 0 when effective mode is 'unlimited', and >0 for 'latest' or 'backfill'.
+    """
+    normalized_job_mode = _normalize_sync_mode(job_mode)
+    if normalized_job_mode is not None:
+        if normalized_job_mode == "unlimited":
+            return "unlimited", 0, True
+        limit = (
+            job_max_items
+            if job_max_items is not None and job_max_items > 0
+            else (runtime_max_items if runtime_max_items > 0 else 30)
+        )
+        return normalized_job_mode, limit, True
+
+    if job_max_items is not None:
+        if job_max_items <= 0:
+            return "unlimited", 0, True
+        fallback_mode: SyncMode = "backfill" if runtime_mode == "backfill" else "latest"
+        return fallback_mode, job_max_items, True
+
+    if runtime_mode == "unlimited" or runtime_max_items <= 0:
+        return "unlimited", 0, False
+    return runtime_mode, runtime_max_items, False
+
+
+def format_sync_mode_label(mode: Optional[str], max_items: Optional[int]) -> str:
+    normalized = _normalize_sync_mode(mode)
+    if normalized == "backfill" and max_items and max_items > 0:
+        return f"Backfill {max_items}"
+    if normalized == "latest" and max_items and max_items > 0:
+        return f"Latest {max_items}"
+    if normalized == "unlimited":
+        return "Unlimited"
+    if max_items and max_items > 0:
+        return f"Latest {max_items}"
+    return "Unlimited"
+
+
+@dataclass
+class _JobProgressTracker:
+    phase: JobPhase = "starting"
+    sync_mode: SyncMode = "unlimited"
+    job_started_monotonic: float = field(default_factory=time.monotonic)
+    phase_started_monotonic: float = field(default_factory=time.monotonic)
+    items_processed: int = 0
+    sync_limit: Optional[int] = None
+    detected_total: Optional[int] = None
+    detected_total_source: Optional[JobTotalSource] = None
+    ingest_total: Optional[int] = None
+    bytes_downloaded: int = 0
+    archive_existing_count: Optional[int] = None
+    current_item: Optional[str] = "Starting gallery-dl…"
+    sidecar_checks: int = 0
+    recent_timestamps: List[float] = field(default_factory=list)
+
+    def record_item(self, current_label: Optional[str] = None) -> None:
+        now = time.monotonic()
+        self.items_processed += 1
+        self.recent_timestamps.append(now)
+        if len(self.recent_timestamps) > 25:
+            self.recent_timestamps = self.recent_timestamps[-25:]
+        if current_label:
+            self.current_item = current_label
+
+    def start_ingest(self, total_files: int, first_filename: Optional[str] = None) -> None:
+        self.phase = "ingesting"
+        self.phase_started_monotonic = time.monotonic()
+        self.items_processed = 0
+        self.ingest_total = total_files
+        self.recent_timestamps = []
+        self.current_item = (
+            f"Ingesting {first_filename}" if first_filename else "Ingesting staged files…"
+        )
+
+    def update_ingest(self, processed: int, total_files: int, filename: str) -> None:
+        now = time.monotonic()
+        if processed > self.items_processed:
+            self.recent_timestamps.append(now)
+            if len(self.recent_timestamps) > 25:
+                self.recent_timestamps = self.recent_timestamps[-25:]
+        self.phase = "ingesting"
+        self.items_processed = processed
+        self.ingest_total = total_files
+        self.current_item = filename
+
+    def apply_detected_total(self, total: int, source: JobTotalSource) -> None:
+        if total <= 0:
+            return
+        # Prefer exact totals over estimates; don't downgrade an exact total to an estimate
+        if self.detected_total_source == "exact" and source != "exact":
+            return
+        self.detected_total = total
+        self.detected_total_source = source
+
+    def to_schema(self) -> JobProgressRead:
+        now = time.monotonic()
+        elapsed_seconds = max(0, int(now - self.job_started_monotonic))
+        phase_elapsed = max(0.25, now - self.phase_started_monotonic)
+
+        items_total: Optional[int] = None
+        total_source: Optional[JobTotalSource] = None
+
+        if self.phase == "ingesting" and self.ingest_total is not None and self.ingest_total > 0:
+            items_total = self.ingest_total
+            total_source = "ingest"
+        elif self.sync_mode == "backfill" and self.sync_limit is not None and self.sync_limit > 0:
+            # In Backfill X mode, progress tracks strictly newly downloaded items toward X
+            items_total = max(self.sync_limit, self.items_processed)
+            total_source = "backfill_target"
+        else:
+            if self.detected_total is not None and self.sync_limit is not None:
+                if self.detected_total <= self.sync_limit:
+                    items_total = self.detected_total
+                    total_source = self.detected_total_source
+                else:
+                    items_total = self.sync_limit
+                    total_source = "sync_limit"
+            elif self.detected_total is not None:
+                items_total = self.detected_total
+                total_source = self.detected_total_source
+            elif self.sync_limit is not None:
+                items_total = self.sync_limit
+                total_source = "sync_limit"
+
+            # Never show negative remaining or >100% if a profile estimate is surpassed
+            if items_total is not None and self.items_processed > items_total:
+                if total_source == "profile_estimate":
+                    items_total = None
+                    total_source = None
+                else:
+                    items_total = self.items_processed
+
+        items_remaining: Optional[int] = (
+            max(0, items_total - self.items_processed) if items_total is not None else None
+        )
+        progress_percent: Optional[float] = (
+            round(min(100.0, (self.items_processed / items_total) * 100.0), 1)
+            if items_total is not None and items_total > 0
+            else None
+        )
+
+        rate_per_min: Optional[float] = None
+        eta_seconds: Optional[int] = None
+        min_samples = 1 if self.phase == "ingesting" else 2
+
+        if self.items_processed >= min_samples and phase_elapsed >= 1.0:
+            avg_rate = self.items_processed / phase_elapsed
+            effective_rate = avg_rate
+            if len(self.recent_timestamps) >= 4:
+                win_dt = self.recent_timestamps[-1] - self.recent_timestamps[0]
+                if win_dt >= 1.5:
+                    win_rate = (len(self.recent_timestamps) - 1) / win_dt
+                    effective_rate = (0.65 * win_rate) + (0.35 * avg_rate)
+
+            if effective_rate > 0:
+                rate_per_min = round(effective_rate * 60.0, 1)
+                if items_remaining is not None:
+                    eta_seconds = max(0, int(round(items_remaining / effective_rate)))
+
+        return JobProgressRead(
+            phase=self.phase,
+            sync_mode=self.sync_mode,
+            items_processed=self.items_processed,
+            items_total=items_total,
+            items_remaining=items_remaining,
+            total_source=total_source,
+            progress_percent=progress_percent,
+            rate_per_min=rate_per_min,
+            eta_seconds=eta_seconds,
+            elapsed_seconds=elapsed_seconds,
+            bytes_downloaded=self.bytes_downloaded,
+            archive_existing_count=self.archive_existing_count,
+            current_item=self.current_item,
+        )
+
+
 def extract_progress_message(status: str, log_output: str) -> Optional[str]:
     if not log_output:
         if status == ScrapeJobStatusEnum.QUEUED.value:
@@ -192,10 +525,60 @@ def extract_progress_message(status: str, log_output: str) -> Optional[str]:
     return lines[-1][:240]
 
 
+def _build_static_progress(job: ScrapeJob) -> JobProgressRead:
+    elapsed: Optional[int] = None
+    if job.started_at is not None:
+        end_dt = job.finished_at or utcnow()
+        start_dt = (
+            job.started_at
+            if job.started_at.tzinfo is not None
+            else job.started_at.replace(tzinfo=timezone.utc)
+        )
+        end_utc = (
+            end_dt if end_dt.tzinfo is not None else end_dt.replace(tzinfo=timezone.utc)
+        )
+        elapsed = max(0, int((end_utc - start_dt).total_seconds()))
+
+    mode = _normalize_sync_mode(job.sync_mode)
+    processed = (
+        max(0, int(job.items_downloaded or 0))
+        if mode == "backfill"
+        else max(0, int(job.items_downloaded or 0) + int(job.items_deduped or 0))
+    )
+    if job.status == ScrapeJobStatusEnum.COMPLETED.value:
+        return JobProgressRead(
+            phase="completed",
+            sync_mode=mode,
+            items_processed=processed,
+            items_total=processed,
+            items_remaining=0,
+            total_source="backfill_target" if mode == "backfill" else "exact",
+            progress_percent=100.0,
+            eta_seconds=0,
+            elapsed_seconds=elapsed,
+        )
+    if job.status == ScrapeJobStatusEnum.FAILED.value:
+        return JobProgressRead(
+            phase="failed",
+            sync_mode=mode,
+            items_processed=processed,
+            elapsed_seconds=elapsed,
+        )
+    if job.status == ScrapeJobStatusEnum.RUNNING.value:
+        return JobProgressRead(
+            phase="downloading",
+            sync_mode=mode,
+            items_processed=processed,
+            elapsed_seconds=elapsed,
+        )
+    return JobProgressRead(phase="queued", sync_mode=mode)
+
+
 def serialize_scrape_job(job: ScrapeJob) -> ScrapeJobRead:
     cfg = get_settings()
     diag_code, diag_hint = analyze_job_diagnostics(job.status, job.log_output)
     staging_path = str((cfg.staging_dir / str(job.id)).as_posix())
+    progress = download_manager.get_job_progress(job)
     return ScrapeJobRead(
         id=job.id,
         performer_id=job.performer_id,
@@ -207,11 +590,14 @@ def serialize_scrape_job(job: ScrapeJob) -> ScrapeJobRead:
         status=job.status,  # type: ignore[arg-type]
         items_downloaded=job.items_downloaded,
         items_deduped=job.items_deduped,
+        sync_mode=_normalize_sync_mode(job.sync_mode),
+        max_items=job.max_items,
         log_output=job.log_output,
         staging_path=staging_path,
         diagnostic_code=diag_code,
         diagnostic_hint=diag_hint,
         progress_message=extract_progress_message(job.status, job.log_output),
+        progress=progress,
         started_at=job.started_at,
         finished_at=job.finished_at,
         created_at=job.created_at,
@@ -233,15 +619,39 @@ class DownloadManager:
 
     def __init__(self) -> None:
         self._queue: asyncio.Queue[int] = asyncio.Queue()
+        self._queued_order: List[int] = []
         self._queued_or_active_ids: Set[int] = set()
         self._running_tasks: Dict[int, asyncio.Task[None]] = {}
         self._active_procs: Dict[int, asyncio.subprocess.Process] = {}
+        self._progress_trackers: Dict[int, _JobProgressTracker] = {}
         self._cancelled_jobs: Set[int] = set()
         self._subscribers: Set[asyncio.Queue[Dict[str, Any]]] = set()
         self._dispatcher_task: Optional[asyncio.Task[None]] = None
         self._scheduler_task: Optional[asyncio.Task[None]] = None
         self._shutdown_event = asyncio.Event()
         self._next_auto_sync_at: Optional[datetime] = None
+
+    def get_job_progress(self, job: ScrapeJob) -> JobProgressRead:
+        tracker = self._progress_trackers.get(job.id)
+        if tracker is not None and job.status == ScrapeJobStatusEnum.RUNNING.value:
+            return tracker.to_schema()
+        if job.status == ScrapeJobStatusEnum.QUEUED.value:
+            pos: Optional[int] = None
+            total_queued = len(self._queued_order)
+            if job.id in self._queued_order:
+                pos = self._queued_order.index(job.id) + 1
+            return JobProgressRead(
+                phase="queued",
+                sync_mode=_normalize_sync_mode(job.sync_mode),
+                queue_position=pos,
+                queue_total=total_queued if total_queued > 0 else None,
+                current_item=(
+                    f"Queued #{pos} of {total_queued}"
+                    if pos is not None and total_queued > 0
+                    else "Waiting in download queue…"
+                ),
+            )
+        return _build_static_progress(job)
 
     @property
     def next_auto_sync_at(self) -> Optional[datetime]:
@@ -298,6 +708,8 @@ class DownloadManager:
 
         self._running_tasks.clear()
         self._active_procs.clear()
+        self._progress_trackers.clear()
+        self._queued_order.clear()
         self._queued_or_active_ids.clear()
 
     async def _recover_jobs_on_startup(self) -> None:
@@ -324,13 +736,23 @@ class DownloadManager:
         for job_id in queued_ids:
             self._enqueue_existing_id(job_id)
 
+    def _remove_from_queued_order(self, job_id: int) -> None:
+        if job_id in self._queued_order:
+            self._queued_order = [jid for jid in self._queued_order if jid != job_id]
+
     def _enqueue_existing_id(self, job_id: int) -> None:
         if job_id not in self._queued_or_active_ids:
             self._queued_or_active_ids.add(job_id)
+            self._queued_order.append(job_id)
             self._queue.put_nowait(job_id)
 
     async def enqueue_source_sync(
-        self, db: AsyncSession, source_id: int, reason: str = "Manual sync"
+        self,
+        db: AsyncSession,
+        source_id: int,
+        reason: str = "Manual sync",
+        sync_mode: Optional[SyncMode] = None,
+        max_items: Optional[int] = None,
     ) -> ScrapeJobRead:
         source = (
             await db.execute(
@@ -362,6 +784,9 @@ class DownloadManager:
         if existing is not None:
             return serialize_scrape_job(existing)
 
+        normalized_mode = _normalize_sync_mode(sync_mode)
+        stored_max_items = None if normalized_mode == "unlimited" else max_items
+
         initial_log = _format_log_entry(
             f"Queued ({reason}) — {source.performer.name} [{source.platform}] {source.url}"
         )
@@ -371,19 +796,26 @@ class DownloadManager:
             status=ScrapeJobStatusEnum.QUEUED.value,
             items_downloaded=0,
             items_deduped=0,
+            sync_mode=normalized_mode,
+            max_items=stored_max_items,
             log_output=initial_log,
         )
         db.add(job)
         await db.commit()
 
         loaded = await self._load_job_with_relations(db, job.id)
-        serialized = serialize_scrape_job(loaded)
         self._enqueue_existing_id(job.id)
+        serialized = serialize_scrape_job(loaded)
         self._broadcast("job_updated", serialized.model_dump(mode="json"))
         return serialized
 
     async def enqueue_performer_sync(
-        self, db: AsyncSession, performer_id: int, reason: str = "Performer sync"
+        self,
+        db: AsyncSession,
+        performer_id: int,
+        reason: str = "Performer sync",
+        sync_mode: Optional[SyncMode] = None,
+        max_items: Optional[int] = None,
     ) -> Tuple[List[ScrapeJobRead], int]:
         performer = (
             await db.execute(
@@ -402,7 +834,13 @@ class DownloadManager:
         created_jobs: List[ScrapeJobRead] = []
         skipped = len(performer.tracked_sources) - len(active_sources)
         for src in active_sources:
-            job_read = await self.enqueue_source_sync(db, src.id, reason=reason)
+            job_read = await self.enqueue_source_sync(
+                db,
+                src.id,
+                reason=reason,
+                sync_mode=sync_mode,
+                max_items=max_items,
+            )
             created_jobs.append(job_read)
         return created_jobs, skipped
 
@@ -411,6 +849,10 @@ class DownloadManager:
     ) -> Tuple[List[ScrapeJobRead], int]:
         runtime = await get_runtime_settings(db, next_auto_sync_at=self._next_auto_sync_at)
         now = utcnow()
+        sched_mode, sched_limit, _ = _resolve_effective_sync(
+            None, None, runtime.default_sync_mode, runtime.max_items_per_sync
+        )
+        sched_mode_label = format_sync_mode_label(sched_mode, sched_limit if sched_limit > 0 else None)
 
         sources = (
             await db.execute(
@@ -442,10 +884,12 @@ class DownloadManager:
                 db,
                 src.id,
                 reason=(
-                    f"Scheduled sync ({effective_minutes}m)"
+                    f"Scheduled sync ({effective_minutes}m · {sched_mode_label})"
                     if not force
-                    else "Manual auto-sync batch"
+                    else f"Manual auto-sync batch ({sched_mode_label})"
                 ),
+                sync_mode=sched_mode,
+                max_items=sched_limit if sched_limit > 0 else None,
             )
             jobs.append(job_read)
             next_due = now + timedelta(minutes=effective_minutes)
@@ -487,18 +931,53 @@ class DownloadManager:
         ).strip()
         await db.commit()
         self._queued_or_active_ids.discard(job_id)
+        self._remove_from_queued_order(job_id)
 
         serialized = serialize_scrape_job(job)
         self._broadcast("job_updated", serialized.model_dump(mode="json"))
         return serialized
 
-    async def retry_job(self, db: AsyncSession, job_id: int) -> ScrapeJobRead:
+    async def retry_job(
+        self,
+        db: AsyncSession,
+        job_id: int,
+        sync_mode: Optional[SyncMode] = None,
+        max_items: Optional[int] = None,
+    ) -> ScrapeJobRead:
         job = await self._load_job_with_relations(db, job_id)
         if job is None:
             raise LookupError("Scrape job not found.")
         if job.source_id is None:
             raise ValueError("Cannot retry this job because its tracked source was deleted.")
-        return await self.enqueue_source_sync(db, job.source_id, reason=f"Retry of job #{job.id}")
+
+        if sync_mode is not None:
+            effective_mode: Optional[SyncMode] = sync_mode
+            effective_max_items = (
+                None
+                if sync_mode == "unlimited"
+                else (max_items if max_items is not None else job.max_items)
+            )
+        elif max_items is not None:
+            if max_items == 0:
+                effective_mode = "unlimited"
+                effective_max_items = None
+            else:
+                effective_mode = _normalize_sync_mode(job.sync_mode) or "latest"
+                if effective_mode == "unlimited":
+                    effective_mode = "latest"
+                effective_max_items = max_items
+        else:
+            effective_mode = _normalize_sync_mode(job.sync_mode)
+            effective_max_items = job.max_items
+
+        mode_label = format_sync_mode_label(effective_mode, effective_max_items)
+        return await self.enqueue_source_sync(
+            db,
+            job.source_id,
+            reason=f"Retry of job #{job.id} ({mode_label})",
+            sync_mode=effective_mode,
+            max_items=effective_max_items,
+        )
 
     async def delete_job(self, db: AsyncSession, job_id: int) -> None:
         job = await db.get(ScrapeJob, job_id)
@@ -510,6 +989,8 @@ class DownloadManager:
         await db.delete(job)
         await db.commit()
         self._queued_or_active_ids.discard(job_id)
+        self._remove_from_queued_order(job_id)
+        self._progress_trackers.pop(job_id, None)
 
         # Clean up staged artifacts for this job if still on disk
         cfg = get_settings()
@@ -583,6 +1064,7 @@ class DownloadManager:
             if job_id in self._cancelled_jobs:
                 self._cancelled_jobs.discard(job_id)
                 self._queued_or_active_ids.discard(job_id)
+                self._remove_from_queued_order(job_id)
                 continue
 
             # Wait until concurrency slot opens based on persisted runtime settings
@@ -596,6 +1078,7 @@ class DownloadManager:
             if self._shutdown_event.is_set():
                 break
 
+            self._remove_from_queued_order(job_id)
             task = asyncio.create_task(
                 self._run_job_wrapper(job_id), name=f"trove-job-{job_id}"
             )
@@ -607,7 +1090,9 @@ class DownloadManager:
         finally:
             self._running_tasks.pop(job_id, None)
             self._active_procs.pop(job_id, None)
+            self._progress_trackers.pop(job_id, None)
             self._queued_or_active_ids.discard(job_id)
+            self._remove_from_queued_order(job_id)
             self._cancelled_jobs.discard(job_id)
             # Polite delay between jobs when other jobs are waiting
             if not self._queue.empty() and not self._shutdown_event.is_set():
@@ -651,6 +1136,7 @@ class DownloadManager:
 
             staging_dir = (cfg.staging_dir / str(job.id)).resolve()
             staging_dir.mkdir(parents=True, exist_ok=True)
+            cfg.tmp_dir.mkdir(parents=True, exist_ok=True)
             archive_path = (cfg.archives_dir / f"{job.source.id}.sqlite3").resolve()
             cookie_path = resolve_cookie_path_for_platform(job.source.platform)
             performer_kw = sanitize_fs_name(job.performer.name, fallback="_Unsorted")
@@ -673,6 +1159,8 @@ class DownloadManager:
                     "-D",
                     str(staging_dir),
                     "-o",
+                    f"downloader.part-directory={cfg.tmp_dir.resolve()}",
+                    "-o",
                     f"extractor.keywords.performer={performer_kw}",
                 ]
             )
@@ -689,11 +1177,35 @@ class DownloadManager:
                     "--verbose",
                 ]
             )
+            effective_mode, effective_limit, is_override = _resolve_effective_sync(
+                job.sync_mode,
+                job.max_items,
+                runtime.default_sync_mode,
+                runtime.max_items_per_sync,
+            )
+            # Persist resolved mode/limit so job history reflects exact execution settings
+            job.sync_mode = effective_mode
+            job.max_items = effective_limit if effective_mode != "unlimited" else None
+
             if cookie_path is not None:
                 args.extend(["--cookies", str(cookie_path)])
-            if runtime.max_items_per_sync > 0:
-                args.extend(["--range", f"1-{runtime.max_items_per_sync}"])
+            if effective_mode == "latest" and effective_limit > 0:
+                args.extend(["--range", f"1-{effective_limit}"])
             args.extend(["--", validated_url])
+
+            archive_existing = await asyncio.to_thread(_count_archive_entries, archive_path)
+            tracker = _JobProgressTracker(
+                phase="downloading",
+                sync_mode=effective_mode,
+                sync_limit=effective_limit if effective_limit > 0 else None,
+                archive_existing_count=archive_existing,
+                current_item=(
+                    f"Scanning feed for up to {effective_limit} unseen item(s)…"
+                    if effective_mode == "backfill" and effective_limit > 0
+                    else "Connecting to source…"
+                ),
+            )
+            self._progress_trackers[job_id] = tracker
 
             job.status = ScrapeJobStatusEnum.RUNNING.value
             job.started_at = utcnow()
@@ -708,6 +1220,26 @@ class DownloadManager:
                 if source_override_kw
                 else f"Source folder routing: Auto-Detect -> /media/{performer_kw}/<Source>/"
             )
+            archive_note = (
+                f"Download archive: /config/archives/{job.source.id}.sqlite3 "
+                f"({archive_existing} previously archived)"
+                if archive_existing is not None
+                else f"Download archive: /config/archives/{job.source.id}.sqlite3"
+            )
+            origin_tag = "[per-run override]" if is_override else "[global setting]"
+            if effective_mode == "latest" and effective_limit > 0:
+                limit_note = (
+                    f"Sync mode: Latest {effective_limit} "
+                    f"(--range 1-{effective_limit}, inspects newest feed window) {origin_tag}"
+                )
+            elif effective_mode == "backfill" and effective_limit > 0:
+                limit_note = (
+                    f"Sync mode: Backfill {effective_limit} "
+                    f"(skips archived items, stops cleanly after {effective_limit} new download(s)) {origin_tag}"
+                )
+            else:
+                limit_note = f"Sync mode: Unlimited {origin_tag}"
+
             start_lines = [
                 _format_log_entry(f"Starting gallery-dl worker for {job.performer.name}"),
                 _format_log_entry(
@@ -716,8 +1248,9 @@ class DownloadManager:
                     else "Config: gallery-dl built-in defaults"
                 ),
                 _format_log_entry(folder_note),
-                _format_log_entry(f"Staging directory: /config/staging/{job.id}"),
-                _format_log_entry(f"Download archive: /config/archives/{job.source.id}.sqlite3"),
+                _format_log_entry(f"Download / staging folder: {staging_dir.as_posix()}"),
+                _format_log_entry(archive_note),
+                _format_log_entry(limit_note),
                 _format_log_entry(f"Request sleep window: {sleep_range}s"),
                 _format_log_entry(cookie_note),
             ]
@@ -770,44 +1303,200 @@ class DownloadManager:
         skipped_counter = 0
         last_flush = asyncio.get_running_loop().time()
 
+        backfill_target: Optional[int] = (
+            effective_limit if effective_mode == "backfill" and effective_limit > 0 else None
+        )
+        backfill_target_reached = False
+        backfill_stop_signalled = False
+        backfill_stop_task: Optional[asyncio.Task[None]] = None
+
+        async def _trigger_backfill_stop(delay_sec: float) -> None:
+            nonlocal backfill_stop_signalled
+            try:
+                if delay_sec > 0:
+                    await asyncio.sleep(delay_sec)
+                if backfill_stop_signalled or proc.returncode is not None:
+                    return
+                backfill_stop_signalled = True
+                stop_line = _format_log_entry(
+                    f"Reached backfill target of {backfill_target} new file(s) — "
+                    "stopping download cleanly and starting ingest…"
+                )
+                log_buffer.append(stop_line)
+                tracker.current_item = (
+                    f"Reached {backfill_target} new file(s) — finishing cleanly…"
+                )
+                self._broadcast(
+                    "job_log",
+                    {
+                        "id": job_id,
+                        "line": stop_line,
+                        "items_downloaded": downloaded_counter,
+                        "items_deduped": skipped_counter,
+                        "progress": tracker.to_schema().model_dump(mode="json"),
+                    },
+                )
+                try:
+                    proc.send_signal(signal.SIGINT)
+                except ProcessLookupError:
+                    return
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    if proc.returncode is None:
+                        try:
+                            proc.terminate()
+                        except ProcessLookupError:
+                            return
+                        try:
+                            await asyncio.wait_for(proc.wait(), timeout=3.0)
+                        except asyncio.TimeoutError:
+                            if proc.returncode is None:
+                                try:
+                                    proc.kill()
+                                except ProcessLookupError:
+                                    pass
+            except asyncio.CancelledError:
+                pass
+
+        async def _progress_heartbeat() -> None:
+            try:
+                while proc.returncode is None and not self._shutdown_event.is_set():
+                    await asyncio.sleep(2.0)
+                    if proc.returncode is not None:
+                        break
+                    tracker.bytes_downloaded = await asyncio.to_thread(
+                        _measure_staging_bytes, staging_dir, cfg.tmp_dir
+                    )
+                    self._broadcast(
+                        "job_progress",
+                        {
+                            "id": job_id,
+                            "items_downloaded": downloaded_counter,
+                            "items_deduped": skipped_counter,
+                            "progress": tracker.to_schema().model_dump(mode="json"),
+                        },
+                    )
+            except asyncio.CancelledError:
+                pass
+
+        heartbeat_task = asyncio.create_task(
+            _progress_heartbeat(), name=f"trove-job-heartbeat-{job_id}"
+        )
+
         assert proc.stdout is not None
-        while True:
-            raw = await proc.stdout.readline()
-            if not raw:
-                break
-            line = _sanitize_log_line(raw.decode("utf-8", errors="replace"))
-            if not line:
-                continue
+        try:
+            while True:
+                raw = await proc.stdout.readline()
+                if not raw:
+                    break
+                line = _sanitize_log_line(raw.decode("utf-8", errors="replace"))
+                if not line:
+                    continue
 
-            # gallery-dl prints "# /path/to/file" for archive-skipped files and "/path/to/file" for downloaded files
-            stripped = line.strip()
-            if stripped.startswith("# ") and str(staging_dir) in stripped:
-                skipped_counter += 1
-            elif str(staging_dir) in stripped and not stripped.endswith(".json"):
-                suffix = Path(stripped).suffix.lower()
-                if suffix in MEDIA_EXTENSIONS:
-                    downloaded_counter += 1
+                # gallery-dl prints "# /path/to/file" for archive-skipped files and "/path/to/file" for downloaded files
+                stripped = line.strip()
+                if stripped.startswith("# ") and str(staging_dir) in stripped:
+                    skipped_counter += 1
+                    skipped_name = Path(stripped[2:].strip()).name
+                    if effective_mode == "backfill":
+                        # Do not count archive-skipped files against the backfill new-download target
+                        tracker.current_item = (
+                            f"Skipped archived ({skipped_counter}) — scanning for unseen…"
+                        )
+                    else:
+                        tracker.record_item(f"Skipped {skipped_name}")
+                elif str(staging_dir) in stripped and stripped.endswith(".json"):
+                    if (
+                        effective_mode != "backfill"
+                        and tracker.sidecar_checks < 5
+                        and tracker.detected_total_source != "exact"
+                    ):
+                        tracker.sidecar_checks += 1
+                        sidecar_total, sidecar_src = await asyncio.to_thread(
+                            _extract_total_from_sidecar, Path(stripped), source_platform
+                        )
+                        if sidecar_total is not None and sidecar_src is not None:
+                            tracker.apply_detected_total(sidecar_total, sidecar_src)
 
-            formatted = _format_log_entry(line)
-            log_buffer.append(formatted)
-            self._broadcast(
-                "job_log",
-                {
-                    "id": job_id,
-                    "line": formatted,
-                    "items_downloaded": downloaded_counter,
-                    "items_deduped": skipped_counter,
-                },
-            )
+                    # If backfill target was just hit and the trailing .json sidecar flushed, stop right away
+                    if backfill_target_reached and not backfill_stop_signalled:
+                        if backfill_stop_task and not backfill_stop_task.done():
+                            backfill_stop_task.cancel()
+                        backfill_stop_task = asyncio.create_task(
+                            _trigger_backfill_stop(0.05),
+                            name=f"trove-job-backfill-stop-{job_id}",
+                        )
+                elif str(staging_dir) in stripped:
+                    suffix = Path(stripped).suffix.lower()
+                    if suffix in MEDIA_EXTENSIONS:
+                        downloaded_counter += 1
+                        tracker.record_item(Path(stripped).name)
+                        if (
+                            backfill_target is not None
+                            and downloaded_counter >= backfill_target
+                            and not backfill_target_reached
+                        ):
+                            backfill_target_reached = True
+                            tracker.current_item = (
+                                f"Reached backfill target ({backfill_target} new) — "
+                                "flushing metadata…"
+                            )
+                            backfill_stop_task = asyncio.create_task(
+                                _trigger_backfill_stop(0.6),
+                                name=f"trove-job-backfill-stop-{job_id}",
+                            )
+                else:
+                    sleep_match = _SLEEP_LOG_RE.search(stripped)
+                    if sleep_match:
+                        tracker.current_item = (
+                            f"Waiting {sleep_match.group(1)}s (rate-limit sleep)…"
+                        )
+                    elif effective_mode != "backfill":
+                        count_match = _COUNT_OF_RE.search(stripped)
+                        if count_match:
+                            cur_n = int(count_match.group(1))
+                            tot_n = int(count_match.group(2))
+                            if tot_n >= cur_n > 0 and tot_n >= tracker.items_processed:
+                                tracker.apply_detected_total(tot_n, "exact")
 
-            now_loop = asyncio.get_running_loop().time()
-            if now_loop - last_flush >= 1.5:
-                last_flush = now_loop
-                await self._flush_progress(
-                    job_id, downloaded_counter, skipped_counter, log_buffer
+                formatted = _format_log_entry(line)
+                log_buffer.append(formatted)
+                self._broadcast(
+                    "job_log",
+                    {
+                        "id": job_id,
+                        "line": formatted,
+                        "items_downloaded": downloaded_counter,
+                        "items_deduped": skipped_counter,
+                        "progress": tracker.to_schema().model_dump(mode="json"),
+                    },
                 )
 
-        return_code = await proc.wait()
+                now_loop = asyncio.get_running_loop().time()
+                if now_loop - last_flush >= 1.5:
+                    last_flush = now_loop
+                    tracker.bytes_downloaded = await asyncio.to_thread(
+                        _measure_staging_bytes, staging_dir, cfg.tmp_dir
+                    )
+                    await self._flush_progress(
+                        job_id, downloaded_counter, skipped_counter, log_buffer
+                    )
+
+            return_code = await proc.wait()
+        finally:
+            if backfill_stop_task is not None and not backfill_stop_task.done():
+                backfill_stop_task.cancel()
+                try:
+                    await backfill_stop_task
+                except asyncio.CancelledError:
+                    pass
+            if not heartbeat_task.done():
+                heartbeat_task.cancel()
+                try:
+                    await heartbeat_task
+                except asyncio.CancelledError:
+                    pass
 
         # Reconcile actual media files present in staging directory
         staged_count = _count_staged_media_files(staging_dir)
@@ -826,7 +1515,19 @@ class DownloadManager:
             )
             return
 
-        if return_code == 0:
+        if return_code == 0 or backfill_target_reached:
+            if staged_count > 0:
+                tracker.start_ingest(staged_count)
+                self._broadcast(
+                    "job_progress",
+                    {
+                        "id": job_id,
+                        "items_downloaded": final_downloaded,
+                        "items_deduped": skipped_counter,
+                        "progress": tracker.to_schema().model_dump(mode="json"),
+                    },
+                )
+
             def _emit_ingest_log(msg: str) -> None:
                 formatted = _format_log_entry(msg)
                 log_buffer.append(formatted)
@@ -837,6 +1538,19 @@ class DownloadManager:
                         "line": formatted,
                         "items_downloaded": final_downloaded,
                         "items_deduped": skipped_counter,
+                        "progress": tracker.to_schema().model_dump(mode="json"),
+                    },
+                )
+
+            def _emit_ingest_progress(processed: int, total_files: int, filename: str) -> None:
+                tracker.update_ingest(processed, total_files, filename)
+                self._broadcast(
+                    "job_progress",
+                    {
+                        "id": job_id,
+                        "items_downloaded": final_downloaded,
+                        "items_deduped": skipped_counter,
+                        "progress": tracker.to_schema().model_dump(mode="json"),
                     },
                 )
 
@@ -847,6 +1561,7 @@ class DownloadManager:
                 fallback_url=source_url,
                 source_override=source_override_val,
                 on_log=_emit_ingest_log,
+                on_progress=_emit_ingest_progress,
             )
 
             total_added = ingest_summary.items_created
@@ -925,6 +1640,7 @@ class DownloadManager:
                     source.last_synced_at = utcnow()
 
             await db.commit()
+            self._progress_trackers.pop(job_id, None)
             loaded = await self._load_job_with_relations(db, job_id)
             if loaded is not None:
                 self._broadcast(

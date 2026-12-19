@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Check, Film, Heart, ImageOff, Maximize2, Star } from 'lucide-react';
 import { formatDuration, formatPlatformLabel } from '@/src/lib/format';
+import { formatPostedDateShort } from '@/src/lib/postedDate';
 import { extractSourceFolder } from '@/src/lib/sourceFolders';
 import type { MediaItem } from '@/src/types/api';
 
@@ -70,6 +71,7 @@ function MediaTile({
 
   const thumbSrc = item.thumb_url || item.media_url;
   const sourceFolder = extractSourceFolder(item.file_path);
+  const postedDateLabel = formatPostedDateShort(item.original_posted_at);
 
   return (
     <article
@@ -147,13 +149,23 @@ function MediaTile({
               </p>
               <p className="mt-0.5 flex items-center gap-1.5 text-[11px] text-zinc-300 font-mono tabular-nums">
                 <span className="truncate">{sourceFolder}</span>
-                {item.width && item.height && (
+                {postedDateLabel ? (
                   <>
                     <span aria-hidden="true">·</span>
-                    <span className="shrink-0">
-                      {item.width}×{item.height}
+                    <span className="shrink-0 text-zinc-200">
+                      {postedDateLabel}
                     </span>
                   </>
+                ) : (
+                  item.width &&
+                  item.height && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="shrink-0">
+                        {item.width}×{item.height}
+                      </span>
+                    </>
+                  )
                 )}
               </p>
             </div>

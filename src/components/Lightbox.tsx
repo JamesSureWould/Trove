@@ -1,10 +1,12 @@
-import { FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { FormEvent, KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
   Eye,
   EyeOff,
   Heart,
+  Pause,
+  Play,
   Plus,
   Star,
   Tag,
@@ -14,14 +16,31 @@ import {
 import { useLightboxShortcuts } from '@/src/hooks/useGalleryShortcuts';
 import {
   formatBytes,
-  formatDate,
   formatPlatformLabel,
 } from '@/src/lib/format';
+import { formatPostedDateShort } from '@/src/lib/postedDate';
 import type { MediaItem, TagSummary } from '@/src/types/api';
+
+const AUTO_PLAY_INTERVALS = [3, 5, 8, 12] as const;
+const AUTO_PLAY_STORAGE_KEY = 'trove_lightbox_autoplay_sec';
+
+function readStoredAutoPlayInterval(): number {
+  try {
+    const raw = Number(window.localStorage.getItem(AUTO_PLAY_STORAGE_KEY));
+    if (AUTO_PLAY_INTERVALS.includes(raw as (typeof AUTO_PLAY_INTERVALS)[number])) {
+      return raw;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return 5;
+}
 
 interface LightboxProps {
   items: MediaItem[];
   currentIndex: number;
+  hasMore?: boolean;
+  onLoadMore?: () => void;
   availableTags: TagSummary[];
   isBlurred: boolean;
   onToggleBlur: () => void;
@@ -37,6 +56,8 @@ interface LightboxProps {
 export function Lightbox({
   items,
   currentIndex,
+  hasMore = false,
+  onLoadMore,
   availableTags,
   isBlurred,
   onToggleBlur,
@@ -51,11 +72,22 @@ export function Lightbox({
   const [tagPopoverOpen, setTagPopoverOpen] = useState(false);
   const [quickTag, setQuickTag] = useState('');
   const [activeSuggestionIdx, setActiveSuggestionIdx] = useState(0);
+  const [autoPlay, setAutoPlay] = useState(false);
+  const [autoPlaySeconds, setAutoPlaySeconds] = useState<number>(
+    readStoredAutoPlayInterval
+  );
+  const [autoPlayProgress, setAutoPlayProgress] = useState(0);
   const tagInputRef = useRef<HTMLInputElement>(null);
 
   const item = items[currentIndex];
   const hasPrev = currentIndex > 0;
   const hasNext = currentIndex < items.length - 1;
+
+  const isVideoFile = Boolean(
+    item &&
+      item.media_type === 'video' &&
+      /\.(mp4|webm|mov|m4v|mkv)(\?|$)/i.test(item.media_url)
+  );
 
   // Focus input cleanly whenever quick-tag popover opens
   useEffect(() => {
@@ -64,13 +96,76 @@ export function Lightbox({
     }
   }, [tagPopoverOpen]);
 
-  const handlePrev = () => {
-    if (hasPrev) onNavigate(currentIndex - 1);
-  };
+  // Prefetch next page when nearing the end of loaded media
+  useEffect(() => {
+    if (hasMore && currentIndex >= items.length - 5) {
+      onLoadMore?.();
+    }
+  }, [currentIndex, hasMore, items.length, onLoadMore]);
 
-  const handleNext = () => {
+  const handlePrev = useCallback(() => {
+    if (hasPrev) onNavigate(currentIndex - 1);
+  }, [currentIndex, hasPrev, onNavigate]);
+
+  const handleNext = useCallback(() => {
     if (hasNext) onNavigate(currentIndex + 1);
-  };
+  }, [currentIndex, hasNext, onNavigate]);
+
+  const advanceAutoPlay = useCallback(() => {
+    if (currentIndex < items.length - 1) {
+      onNavigate(currentIndex + 1);
+      return;
+    }
+    if (hasMore) {
+      onLoadMore?.();
+      return;
+    }
+    if (items.length > 1) {
+      onNavigate(0);
+    } else {
+      setAutoPlay(false);
+    }
+  }, [currentIndex, hasMore, items.length, onLoadMore, onNavigate]);
+
+  // Image slideshow timer with smooth progress indicator
+  useEffect(() => {
+    if (!autoPlay || !item || isVideoFile || tagPopoverOpen) {
+      setAutoPlayProgress(0);
+      return;
+    }
+
+    const durationMs = autoPlaySeconds * 1000;
+    let rafId = 0;
+    let elapsedMs = 0;
+    let lastTs = performance.now();
+
+    const tick = (now: number) => {
+      const dt = Math.min(100, Math.max(0, now - lastTs));
+      lastTs = now;
+      if (!document.hidden) {
+        elapsedMs += dt;
+        const pct = Math.min(100, (elapsedMs / durationMs) * 100);
+        setAutoPlayProgress(pct);
+        if (elapsedMs >= durationMs) {
+          advanceAutoPlay();
+          return;
+        }
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [
+    advanceAutoPlay,
+    autoPlay,
+    autoPlaySeconds,
+    isVideoFile,
+    item,
+    tagPopoverOpen,
+  ]);
 
   useLightboxShortcuts({
     enabled: Boolean(item),
@@ -96,6 +191,9 @@ export function Lightbox({
     },
     onTrash: () => {
       if (item) onTrash(item);
+    },
+    onToggleAutoPlay: () => {
+      setAutoPlay((prev) => !prev);
     },
   });
 
@@ -163,9 +261,14 @@ export function Lightbox({
     }
   };
 
-  const isVideoFile =
-    item.media_type === 'video' &&
-    /\.(mp4|webm|mov|m4v|mkv)(\?|$)/i.test(item.media_url);
+  const handleAutoPlayIntervalChange = (seconds: number) => {
+    setAutoPlaySeconds(seconds);
+    try {
+      window.localStorage.setItem(AUTO_PLAY_STORAGE_KEY, String(seconds));
+    } catch {
+      // Ignore storage errors
+    }
+  };
 
   return (
     <div
@@ -202,18 +305,70 @@ export function Lightbox({
           <span className="hidden md:inline font-mono text-xs tabular-nums text-zinc-500">
             {formatBytes(item.file_size)}
           </span>
-          <span aria-hidden="true" className="hidden lg:inline text-zinc-600">
-            ·
-          </span>
-          <span className="hidden lg:inline text-xs text-zinc-500">
-            {formatDate(item.original_posted_at)}
-          </span>
+          {formatPostedDateShort(item.original_posted_at) && (
+            <>
+              <span aria-hidden="true" className="hidden lg:inline text-zinc-600">
+                ·
+              </span>
+              <span className="hidden lg:inline font-mono text-xs tabular-nums text-zinc-400">
+                Posted {formatPostedDateShort(item.original_posted_at)}
+              </span>
+            </>
+          )}
         </div>
 
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
           <span className="font-mono text-xs tabular-nums text-zinc-500">
             {currentIndex + 1} / {items.length}
           </span>
+
+          {/* Auto-Advance Slideshow / Video Queue Control */}
+          <div className="flex items-center rounded-lg border border-zinc-800 bg-zinc-900 overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setAutoPlay((prev) => !prev)}
+              aria-pressed={autoPlay}
+              disabled={items.length <= 1 && !hasMore}
+              title={
+                autoPlay
+                  ? 'Pause auto-advance (A)'
+                  : 'Auto-advance images and play clips back-to-back (A)'
+              }
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                autoPlay
+                  ? 'bg-rose-500/20 text-rose-200 hover:bg-rose-500/30'
+                  : 'text-zinc-300 hover:bg-zinc-800 hover:text-white'
+              }`}
+            >
+              {autoPlay ? (
+                <Pause className="h-3.5 w-3.5 text-rose-400" />
+              ) : (
+                <Play className="h-3.5 w-3.5" />
+              )}
+              <span className="hidden sm:inline">
+                {autoPlay ? 'Auto On' : 'Auto'}
+              </span>
+              <kbd className="hidden md:inline font-mono text-[10px] text-zinc-500">
+                A
+              </kbd>
+            </button>
+            <select
+              value={autoPlaySeconds}
+              onChange={(e) =>
+                handleAutoPlayIntervalChange(Number(e.target.value))
+              }
+              aria-label="Image auto-advance interval"
+              title="Seconds per image (videos play to completion)"
+              className="border-l border-zinc-800 bg-zinc-900 px-1.5 py-1.5 font-mono text-[11px] text-zinc-300 focus:outline-none cursor-pointer"
+            >
+              {AUTO_PLAY_INTERVALS.map((sec) => (
+                <option key={sec} value={sec} className="bg-zinc-900">
+                  {sec}s
+                </option>
+              ))}
+            </select>
+          </div>
+
           <button
             type="button"
             onClick={onToggleBlur}
@@ -241,6 +396,17 @@ export function Lightbox({
 
       {/* Main Media Viewport */}
       <div className="relative flex flex-1 items-center justify-center overflow-hidden p-4 sm:p-8">
+        {autoPlay && !isVideoFile && !tagPopoverOpen && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 top-0 z-20 h-0.5 bg-zinc-900"
+          >
+            <div
+              className="h-full bg-rose-500 transition-[width] duration-75 ease-linear"
+              style={{ width: `${autoPlayProgress}%` }}
+            />
+          </div>
+        )}
         <button
           type="button"
           onClick={handlePrev}
@@ -258,7 +424,12 @@ export function Lightbox({
               src={item.media_url}
               controls
               autoPlay
-              loop
+              loop={!autoPlay}
+              onEnded={() => {
+                if (autoPlay && !tagPopoverOpen) {
+                  advanceAutoPlay();
+                }
+              }}
               className={`max-h-[calc(100vh-11rem)] max-w-full rounded-lg transition-all duration-200 ${
                 isBlurred ? 'blur-3xl scale-105 brightness-75' : ''
               }`}

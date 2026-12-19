@@ -15,12 +15,15 @@ services:
       - PORT=8080
       - CONFIG_DIR=/config
       - MEDIA_DIR=/media
+      - DOWNLOADS_DIR=/downloads
       - GLOBAL_PHASH_DEDUP=false
       - PHASH_THRESHOLD=6
       - DEFAULT_RATE_LIMIT_SECONDS=2.0
     volumes:
-      # Unraid appdata volume: SQLite DB (WAL), thumbs, staging, cookies, gallery-dl archives
+      # Unraid appdata volume: SQLite DB (WAL), thumbs, cookies, gallery-dl archives
       - /mnt/user/appdata/trove:/config
+      # Visible temp/staging download folder for active gallery-dl jobs & partial files
+      - /mnt/user/data/downloads/trove:/downloads
       # Human-readable final archive: /media/<Performer>/<Platform>/<filename>
       - /mnt/user/data/media/trove:/media
     labels:

@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     # Unraid volume directories
     config_dir: Path = Field(default=Path("/config"), alias="CONFIG_DIR")
     media_dir: Path = Field(default=Path("/media"), alias="MEDIA_DIR")
+    downloads_dir: Path = Field(default=Path("/downloads"), alias="DOWNLOADS_DIR")
     frontend_dist_dir: Path = Field(
         default=Path("/app/frontend/dist"),
         alias="FRONTEND_DIST_DIR",
@@ -58,7 +59,7 @@ class Settings(BaseSettings):
 
     @property
     def staging_dir(self) -> Path:
-        return self.config_dir / "staging"
+        return self.downloads_dir
 
     @property
     def cookies_dir(self) -> Path:
@@ -70,7 +71,7 @@ class Settings(BaseSettings):
 
     @property
     def tmp_dir(self) -> Path:
-        return self.config_dir / "tmp"
+        return self.downloads_dir / "tmp"
 
     @property
     def gallery_dl_conf_path(self) -> Path:
@@ -85,13 +86,13 @@ class Settings(BaseSettings):
         ]
 
     def ensure_directories(self) -> None:
-        """Create required /config subdirectories, /media root, and starter gallery-dl.conf if missing."""
+        """Create required /config, /downloads, and /media directories plus starter gallery-dl.conf."""
         for directory in (
             self.config_dir,
             self.thumbs_dir,
-            self.staging_dir,
             self.cookies_dir,
             self.archives_dir,
+            self.downloads_dir,
             self.tmp_dir,
             self.media_dir,
         ):

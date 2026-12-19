@@ -31,6 +31,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PORT=8080 \
     CONFIG_DIR=/config \
     MEDIA_DIR=/media \
+    DOWNLOADS_DIR=/downloads \
     FRONTEND_DIST_DIR=/app/frontend/dist
 
 # Install FFmpeg, gosu (for safe PUID/PGID privilege drop), tzdata, and curl
@@ -61,9 +62,9 @@ COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
 # Create default mount points
-RUN mkdir -p /config /media
+RUN mkdir -p /config /media /downloads
 
-VOLUME ["/config", "/media"]
+VOLUME ["/config", "/media", "/downloads"]
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \

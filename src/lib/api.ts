@@ -11,6 +11,7 @@ import type {
   CookieScope,
   HealthResponse,
   JobLogEvent,
+  JobProgressEvent,
   MediaItem,
   MediaListResponse,
   MediaQueryParams,
@@ -20,6 +21,7 @@ import type {
   Performer,
   PerformerCreatePayload,
   PerformerListResponse,
+  PerformerTimeline,
   PerformerUpdatePayload,
   RuntimeSettings,
   RuntimeSettingsUpdatePayload,
@@ -27,6 +29,7 @@ import type {
   ScrapeJob,
   ScrapeJobListResponse,
   ScrapeJobStatus,
+  SyncRunOptions,
   SyncTriggerResponse,
   TagSummary,
   TrackedSource,
@@ -177,6 +180,13 @@ export const api = {
           method: 'DELETE',
         }),
       () => previewStore.deletePerformer(id)
+    );
+  },
+
+  getPerformerTimeline(performerId: number): Promise<PerformerTimeline> {
+    return withBackendFallback(
+      () => requestJson<PerformerTimeline>(`/api/performers/${performerId}/timeline`),
+      () => previewStore.getPerformerTimeline(performerId)
     );
   },
 
@@ -455,23 +465,31 @@ export const api = {
     );
   },
 
-  syncSource(sourceId: number): Promise<SyncTriggerResponse> {
+  syncSource(sourceId: number, options?: SyncRunOptions): Promise<SyncTriggerResponse> {
+    const qs = new URLSearchParams();
+    if (options?.syncMode) qs.set('sync_mode', options.syncMode);
+    if (options?.maxItems != null) qs.set('max_items', String(options.maxItems));
+    const query = qs.toString() ? `?${qs.toString()}` : '';
     return withBackendFallback(
       () =>
-        requestJson<SyncTriggerResponse>(`/api/jobs/sync/source/${sourceId}`, {
+        requestJson<SyncTriggerResponse>(`/api/jobs/sync/source/${sourceId}${query}`, {
           method: 'POST',
         }),
-      () => previewDownloaderStore.syncSource(sourceId)
+      () => previewDownloaderStore.syncSource(sourceId, undefined, options)
     );
   },
 
-  syncPerformer(performerId: number): Promise<SyncTriggerResponse> {
+  syncPerformer(performerId: number, options?: SyncRunOptions): Promise<SyncTriggerResponse> {
+    const qs = new URLSearchParams();
+    if (options?.syncMode) qs.set('sync_mode', options.syncMode);
+    if (options?.maxItems != null) qs.set('max_items', String(options.maxItems));
+    const query = qs.toString() ? `?${qs.toString()}` : '';
     return withBackendFallback(
       () =>
-        requestJson<SyncTriggerResponse>(`/api/jobs/sync/performer/${performerId}`, {
+        requestJson<SyncTriggerResponse>(`/api/jobs/sync/performer/${performerId}${query}`, {
           method: 'POST',
         }),
-      () => previewDownloaderStore.syncPerformer(performerId)
+      () => previewDownloaderStore.syncPerformer(performerId, options)
     );
   },
 
@@ -495,13 +513,17 @@ export const api = {
     );
   },
 
-  retryJob(jobId: number): Promise<ScrapeJob> {
+  retryJob(jobId: number, options?: SyncRunOptions): Promise<ScrapeJob> {
+    const qs = new URLSearchParams();
+    if (options?.syncMode) qs.set('sync_mode', options.syncMode);
+    if (options?.maxItems != null) qs.set('max_items', String(options.maxItems));
+    const query = qs.toString() ? `?${qs.toString()}` : '';
     return withBackendFallback(
       () =>
-        requestJson<ScrapeJob>(`/api/jobs/${jobId}/retry`, {
+        requestJson<ScrapeJob>(`/api/jobs/${jobId}/retry${query}`, {
           method: 'POST',
         }),
-      () => previewDownloaderStore.retryJob(jobId)
+      () => previewDownloaderStore.retryJob(jobId, options)
     );
   },
 
@@ -519,6 +541,7 @@ export const api = {
     onConnected?: (mode: 'sse' | 'preview') => void;
     onJobUpdated: (job: ScrapeJob) => void;
     onJobLog: (event: JobLogEvent) => void;
+    onJobProgress?: (event: JobProgressEvent) => void;
     onJobDeleted: (id: number) => void;
   }): () => void {
     let closed = false;
@@ -546,6 +569,13 @@ export const api = {
             // Ignore malformed SSE payload
           }
         });
+        eventSource.addEventListener('job_progress', (ev) => {
+          try {
+            callbacks.onJobProgress?.(JSON.parse((ev as MessageEvent).data) as JobProgressEvent);
+          } catch {
+            // Ignore malformed SSE payload
+          }
+        });
         eventSource.addEventListener('job_deleted', (ev) => {
           try {
             const data = JSON.parse((ev as MessageEvent).data) as { id?: number };
@@ -559,6 +589,7 @@ export const api = {
         unsubPreview = previewDownloaderStore.subscribe({
           onJobUpdated: callbacks.onJobUpdated,
           onJobLog: callbacks.onJobLog,
+          onJobProgress: callbacks.onJobProgress,
           onJobDeleted: callbacks.onJobDeleted,
         });
       }

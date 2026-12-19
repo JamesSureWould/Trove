@@ -7,6 +7,7 @@ TZ="${TZ:-UTC}"
 PORT="${PORT:-8080}"
 CONFIG_DIR="${CONFIG_DIR:-/config}"
 MEDIA_DIR="${MEDIA_DIR:-/media}"
+DOWNLOADS_DIR="${DOWNLOADS_DIR:-/downloads}"
 
 # Configure container timezone when zoneinfo exists
 if [ -f "/usr/share/zoneinfo/${TZ}" ]; then
@@ -26,14 +27,14 @@ if ! getent passwd "${PUID}" >/dev/null 2>&1; then
 fi
 USER_NAME="$(getent passwd "${PUID}" | cut -d: -f1)"
 
-# Prepare persistent Unraid /config subdirectories and /media root
+# Prepare persistent Unraid /config, /downloads (temp/staging), and /media directories
 mkdir -p \
     "${CONFIG_DIR}" \
     "${CONFIG_DIR}/thumbs" \
-    "${CONFIG_DIR}/staging" \
     "${CONFIG_DIR}/cookies" \
     "${CONFIG_DIR}/archives" \
-    "${CONFIG_DIR}/tmp" \
+    "${DOWNLOADS_DIR}" \
+    "${DOWNLOADS_DIR}/tmp" \
     "${MEDIA_DIR}"
 
 # Seed starter gallery-dl.conf on first run without overwriting user customizations
@@ -41,9 +42,10 @@ if [ ! -f "${CONFIG_DIR}/gallery-dl.conf" ] && [ -f "/app/backend/app/defaults/g
     cp /app/backend/app/defaults/gallery-dl.conf "${CONFIG_DIR}/gallery-dl.conf"
 fi
 
-# Ensure the runtime user owns /config and /app; avoid recursive chown on /media
+# Ensure the runtime user owns /config, /downloads, and /app; avoid recursive chown on /media
 # so large multi-terabyte Unraid shares boot instantaneously.
 chown -R "${PUID}:${PGID}" "${CONFIG_DIR}" /app/backend
+chown -R "${PUID}:${PGID}" "${DOWNLOADS_DIR}" 2>/dev/null || true
 if [ "$(stat -c '%u:%g' "${MEDIA_DIR}" 2>/dev/null || echo '')" != "${PUID}:${PGID}" ]; then
     chown "${PUID}:${PGID}" "${MEDIA_DIR}" 2>/dev/null || true
 fi

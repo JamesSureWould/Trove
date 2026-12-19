@@ -1,3 +1,4 @@
+import { computeAgeAtPosting, getPostedYear } from '@/src/lib/postedDate';
 import type { MediaItem, Performer } from '@/src/types/api';
 
 export interface ParsedSearchToken {
@@ -113,6 +114,10 @@ export function matchesSearchQuery(
 
     const ratingMatch = expr.match(/^rating:(>=|<=|>|<|=)?([0-5])$/);
     const dimMatch = expr.match(/^(width|height):(>=|<=|>|<|=)?(\d{1,5})$/);
+    const yearRangeMatch = expr.match(/^year:((?:19|20)\d{2})-((?:19|20)\d{2})$/);
+    const yearOpMatch = expr.match(/^year:(>=|<=|>|<|=)?((?:19|20)\d{2})$/);
+    const ageRangeMatch = expr.match(/^age:(\d{1,3})-(\d{1,3})$/);
+    const ageOpMatch = expr.match(/^age:(>=|<=|>|<|=)?(\d{1,3})$/);
 
     if (ratingMatch) {
       const op = ratingMatch[1] || '=';
@@ -123,6 +128,44 @@ export function matchesSearchQuery(
       const op = dimMatch[2] || '=';
       const target = Number(dimMatch[3]);
       matched = dim != null && compareNumeric(dim, op, target);
+    } else if (yearRangeMatch) {
+      const yr = getPostedYear(item.original_posted_at);
+      const y1 = Number(yearRangeMatch[1]);
+      const y2 = Number(yearRangeMatch[2]);
+      const lo = Math.min(y1, y2);
+      const hi = Math.max(y1, y2);
+      matched = yr !== null && yr >= lo && yr <= hi;
+    } else if (yearOpMatch) {
+      const yr = getPostedYear(item.original_posted_at);
+      const op = yearOpMatch[1] || '=';
+      const target = Number(yearOpMatch[2]);
+      matched = yr !== null && compareNumeric(yr, op, target);
+    } else if (ageRangeMatch) {
+      const birth = item.performer_birthdate ?? performer?.metadata_json?.birthdate;
+      const ageInfo = computeAgeAtPosting(birth, item.original_posted_at);
+      const a1 = Number(ageRangeMatch[1]);
+      const a2 = Number(ageRangeMatch[2]);
+      const lo = Math.min(a1, a2);
+      const hi = Math.max(a1, a2);
+      matched = ageInfo !== null && ageInfo.maxAge >= lo && ageInfo.minAge <= hi;
+    } else if (ageOpMatch) {
+      const birth = item.performer_birthdate ?? performer?.metadata_json?.birthdate;
+      const ageInfo = computeAgeAtPosting(birth, item.original_posted_at);
+      const op = ageOpMatch[1] || '=';
+      const target = Number(ageOpMatch[2]);
+      if (ageInfo === null) {
+        matched = false;
+      } else if (op === '>=') {
+        matched = ageInfo.maxAge >= target;
+      } else if (op === '>') {
+        matched = ageInfo.maxAge > target;
+      } else if (op === '<=') {
+        matched = ageInfo.minAge <= target;
+      } else if (op === '<') {
+        matched = ageInfo.minAge < target;
+      } else {
+        matched = ageInfo.minAge <= target && ageInfo.maxAge >= target;
+      }
     } else if (expr.startsWith('performer:')) {
       const val = expr.slice('performer:'.length).replace(/_/g, ' ').trim();
       const slugNeedle = val.replace(/\s+/g, '-');
@@ -158,6 +201,8 @@ export function matchesSearchQuery(
     } else if (expr.startsWith('type:')) {
       const val = expr.slice('type:'.length).trim();
       matched = val === 'image' || val === 'video' ? item.media_type === val : true;
+    } else if (expr === 'has:date' || expr === 'is:dated' || expr === 'has:posted') {
+      matched = Boolean(item.original_posted_at);
     } else if (expr === 'is:favorite' || expr === 'is:fav') {
       matched = item.is_favorite;
     } else if (expr === 'is:rated' || expr === 'has:rating') {
@@ -194,19 +239,19 @@ export function matchesSearchQuery(
 
 export const SEARCH_SYNTAX_EXAMPLES: { query: string; label: string }[] = [
   {
-    query: 'performer:clara platform:instagram rating:>=4',
-    label: 'High-rated Instagram items for Clara',
+    query: 'performer:clara year:2026 rating:>=4',
+    label: 'High-rated 2026 posts for Clara',
+  },
+  {
+    query: 'age:22-24 platform:instagram',
+    label: 'Instagram posts from ages 22–24',
   },
   {
     query: 'platform:instagram -sub:spam is:favorite',
     label: 'Favorites on Instagram excluding r/spam',
   },
   {
-    query: 'merged:true -type:video',
-    label: 'Cross-posted images with merged provenance',
-  },
-  {
-    query: 'sub:editorialportraits rating:5',
-    label: '5-star posts from r/editorialportraits',
+    query: 'has:date year:>=2024 -type:video',
+    label: 'Verified-date images from 2024 onward',
   },
 ];

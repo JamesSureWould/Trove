@@ -91,8 +91,6 @@ STAT_LABEL_MAP: Dict[str, str] = {
     "shoe size": "shoe_size",
     "astrological sign": "astrological_sign",
     "zodiac sign": "astrological_sign",
-    "solo": "performances",
-    "performances": "performances",
 }
 
 IGNORED_STAT_KEYS: frozenset[str] = frozenset(
@@ -106,6 +104,8 @@ IGNORED_STAT_KEYS: frozenset[str] = frozenset(
         "social media",
         "links",
         "follow",
+        "solo",
+        "performances",
     }
 )
 
@@ -525,8 +525,214 @@ def _clone_fragment(container: Tag) -> Tag:
     return frag.find(container.name) or frag
 
 
+_MONTH_MAP: Dict[str, int] = {
+    "jan": 1,
+    "january": 1,
+    "feb": 2,
+    "february": 2,
+    "mar": 3,
+    "march": 3,
+    "apr": 4,
+    "april": 4,
+    "may": 5,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "aug": 8,
+    "august": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
+}
+
+
+def _standardize_birthdate(raw: str) -> str:
+    """Standardize birthdate into MM/DD/YYYY, MM/YYYY, or YYYY; return '' if unparseable."""
+    text = _clean_text(raw)
+    if not text:
+        return ""
+
+    # ISO YYYY-MM-DD
+    m = re.search(r"\b((?:19|20)\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\b", text)
+    if m:
+        year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1 <= month <= 12 and 1 <= day <= 31:
+            return f"{month:02d}/{day:02d}/{year:04d}"
+
+    # US MM/DD/YYYY
+    m = re.search(r"\b(\d{1,2})/(\d{1,2})/((?:19|20)\d{2})\b", text)
+    if m:
+        month, day, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1 <= month <= 12 and 1 <= day <= 31:
+            return f"{month:02d}/{day:02d}/{year:04d}"
+
+    # "30th of June 2002" or "30 June 2002"
+    m = re.search(
+        r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?([A-Za-z]+),?\s+((?:19|20)\d{2})\b",
+        text,
+        flags=re.I,
+    )
+    if m:
+        day = int(m.group(1))
+        month = _MONTH_MAP.get(m.group(2).lower())
+        year = int(m.group(3))
+        if month and 1 <= day <= 31:
+            return f"{month:02d}/{day:02d}/{year:04d}"
+
+    # "June 30, 2002" or "Jun 30th 2002"
+    m = re.search(
+        r"\b([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+((?:19|20)\d{2})\b",
+        text,
+        flags=re.I,
+    )
+    if m:
+        month = _MONTH_MAP.get(m.group(1).lower())
+        day = int(m.group(2))
+        year = int(m.group(3))
+        if month and 1 <= day <= 31:
+            return f"{month:02d}/{day:02d}/{year:04d}"
+
+    # Month + Year: "June 2002" or "06/2002" or "2002-06"
+    m = re.search(r"\b([A-Za-z]+),?\s+((?:19|20)\d{2})\b", text, flags=re.I)
+    if m:
+        month = _MONTH_MAP.get(m.group(1).lower())
+        year = int(m.group(2))
+        if month:
+            return f"{month:02d}/{year:04d}"
+
+    m = re.search(r"\b(\d{1,2})/((?:19|20)\d{2})\b", text)
+    if m:
+        month, year = int(m.group(1)), int(m.group(2))
+        if 1 <= month <= 12:
+            return f"{month:02d}/{year:04d}"
+
+    m = re.search(r"\b((?:19|20)\d{2})-(\d{1,2})\b", text)
+    if m:
+        year, month = int(m.group(1)), int(m.group(2))
+        if 1 <= month <= 12:
+            return f"{month:02d}/{year:04d}"
+
+    # Year only: "2002"
+    m = re.search(r"\b((?:19|20)\d{2})\b", text)
+    if m:
+        return m.group(1)
+
+    return ""
+
+
+def _standardize_height_cm(raw: str) -> str:
+    """Extract canonical height in centimeters as a clean integer string (e.g. '157')."""
+    text = _clean_text(raw)
+    if not text:
+        return ""
+
+    # Explicit cm: "5'2\" (or 157 cm) (Petite)" -> "157"
+    m = re.search(r"\b(\d{2,3}(?:\.\d+)?)\s*cm\b", text, flags=re.I)
+    if m:
+        cm = round(float(m.group(1)))
+        if 90 <= cm <= 250:
+            return str(cm)
+
+    # Explicit meters: "1.72 m" -> "172"
+    m = re.search(r"\b(1\.\d{1,2}|2\.\d{1,2})\s*m\b", text, flags=re.I)
+    if m:
+        cm = round(float(m.group(1)) * 100)
+        if 90 <= cm <= 250:
+            return str(cm)
+
+    # Imperial feet/inches: "5'2\"" or "5 ft 2 in" -> "157"
+    m = re.search(
+        r"\b([3-7])\s*(?:'|′|ft\.?)\s*(\d{1,2}(?:\.\d+)?)?\s*(?:\"|″|in\.?)?",
+        text,
+        flags=re.I,
+    )
+    if m:
+        feet = int(m.group(1))
+        inches = float(m.group(2)) if m.group(2) else 0.0
+        if 0 <= inches < 12:
+            cm = round((feet * 12 + inches) * 2.54)
+            if 90 <= cm <= 250:
+                return str(cm)
+
+    # Bare numeric cm: "157"
+    m = re.fullmatch(r"(\d{3}(?:\.\d+)?)", text)
+    if m:
+        cm = round(float(m.group(1)))
+        if 90 <= cm <= 250:
+            return str(cm)
+
+    return ""
+
+
+def _standardize_weight_kg(raw: str) -> str:
+    """Extract canonical weight in kilograms as a clean integer string (e.g. '58')."""
+    text = _clean_text(raw)
+    if not text:
+        return ""
+
+    # Explicit kg: "127 lbs (or 58 kg)" -> "58"
+    m = re.search(r"\b(\d{2,3}(?:\.\d+)?)\s*kg\b", text, flags=re.I)
+    if m:
+        kg = round(float(m.group(1)))
+        if 30 <= kg <= 250:
+            return str(kg)
+
+    # Explicit lbs: "127 lbs" -> "58"
+    m = re.search(r"\b(\d{2,3}(?:\.\d+)?)\s*(?:lbs?|pounds?)\b", text, flags=re.I)
+    if m:
+        kg = round(float(m.group(1)) * 0.45359237)
+        if 30 <= kg <= 250:
+            return str(kg)
+
+    # Bare numeric kg: "58"
+    m = re.fullmatch(r"(\d{2,3}(?:\.\d+)?)", text)
+    if m:
+        kg = round(float(m.group(1)))
+        if 30 <= kg <= 250:
+            return str(kg)
+
+    return ""
+
+
+def _standardize_measurements(raw: str) -> str:
+    """Normalize B-W-H measurements into clean 'A-B-C' (stripping '(B-W-H)', WHR, and noise)."""
+    text = _clean_text(raw)
+    if not text:
+        return ""
+    m = re.search(r"\b(\d{2,3})\s*[-–—/]\s*(\d{2,3})\s*[-–—/]\s*(\d{2,3})\b", text)
+    if m:
+        return f"{int(m.group(1))}-{int(m.group(2))}-{int(m.group(3))}"
+    return ""
+
+
+def _standardize_years_active(raw: str) -> str:
+    """Strip Babepedia parenthetical commentary from years active (e.g. '2017–Present')."""
+    text = re.sub(r"\s*\([^)]*\)", "", _clean_text(raw)).strip()
+    if not text:
+        return ""
+    m = re.search(
+        r"\b((?:19|20)\d{2})\s*[-–—to]+\s*((?:19|20)\d{2}|present)\b",
+        text,
+        flags=re.I,
+    )
+    if m:
+        end = "Present" if m.group(2).lower() == "present" else m.group(2)
+        return f"{m.group(1)}–{end}"
+    m = re.search(r"\b((?:19|20)\d{2})\b", text)
+    if m:
+        return m.group(1)
+    return text
+
+
 def _clean_stat_value(canonical_key: str, raw_val: str, container: Optional[Tag] = None) -> str:
-    """Normalize Babepedia stat values by removing UI buttons, conversion links, and flag noise."""
+    """Normalize Babepedia stat values into standardized formats and strip UI noise."""
     val = _clean_text(raw_val).lstrip(":-–— ").strip()
     # Remove trailing Babepedia UI toggle text (e.g., "show conversions", "edit")
     val = re.sub(
@@ -536,6 +742,25 @@ def _clean_stat_value(canonical_key: str, raw_val: str, container: Optional[Tag]
         flags=re.I,
     ).strip()
     val = re.sub(r"\s*\(\s*edit\s*\)\s*$", "", val, flags=re.I).strip()
+
+    if canonical_key == "birthdate":
+        return _standardize_birthdate(val)
+
+    if canonical_key == "age":
+        m = re.search(r"\b(\d{2})\b", val)
+        return m.group(1) if m else ""
+
+    if canonical_key == "height":
+        return _standardize_height_cm(val)
+
+    if canonical_key == "weight":
+        return _standardize_weight_kg(val)
+
+    if canonical_key == "measurements":
+        return _standardize_measurements(val)
+
+    if canonical_key == "years_active":
+        return _standardize_years_active(val)
 
     if canonical_key == "birthplace":
         # Remove rank suffixes like "(#249)"
@@ -760,9 +985,9 @@ def _parse_metadata_stats(soup: BeautifulSoup) -> Dict[str, str]:
         for dt, dd in zip(dts, dds):
             record_stat(dt.get_text(" "), dd.get_text(" "), container=dd)
 
-    # 3. Section headings matching Babepedia's Biography sidebar ("Personal", "Body", "Performances", "Extra")
+    # 3. Section headings matching Babepedia's Biography sidebar ("Personal", "Body", "Extra")
     stat_heading_re = re.compile(
-        r"^(personal|body|physical|measurements|performances|extra|biography|stats)\b",
+        r"^(personal|body|physical|measurements|extra|biography|stats)\b",
         flags=re.I,
     )
     for heading in soup.select("h2, h3, h4, h5, .heading, .section-title, .subheader"):

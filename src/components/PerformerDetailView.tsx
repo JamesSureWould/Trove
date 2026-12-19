@@ -1,30 +1,50 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  CalendarCheck2,
+  ChevronsDown,
   ExternalLink,
   FolderOutput,
   FolderSearch,
   Loader2,
   Menu,
   PanelRight,
+  Pause,
   Pencil,
   Plus,
   RefreshCw,
   Trash2,
   User,
 } from 'lucide-react';
+import { AutoScrollDock } from '@/src/components/AutoScrollDock';
 import { BulkActionToolbar } from '@/src/components/BulkActionToolbar';
 import { InspectorSidebar } from '@/src/components/InspectorSidebar';
 import { MasonryGallery } from '@/src/components/MasonryGallery';
-import { TrackedSourceModal } from '@/src/components/TrackedSourceModal';
-import { formatDate, isSafeHttpUrl } from '@/src/lib/format';
 import {
+  SyncModeSelector,
+  type SyncModeChoice,
+  formatSyncModeLabel,
+  resolveSyncRunOptions,
+} from '@/src/components/SyncModeSelector';
+import { TrackedSourceModal } from '@/src/components/TrackedSourceModal';
+import { useAutoScroll } from '@/src/hooks/useAutoScroll';
+import { formatDate, isSafeHttpUrl } from '@/src/lib/format';
+import { formatPostedDateShort } from '@/src/lib/postedDate';
+import {
+  HIDDEN_STAT_KEYS,
   KNOWN_STAT_KEYS,
   PHYSICAL_STATS_FIELDS,
   PROFILE_CAREER_FIELDS,
+  type UnitSystem,
+  formatPerformerStatValue,
   getSourceDisplayLabel,
   getStatDisplayLabel,
 } from '@/src/lib/performerStats';
+import {
+  type PerformerTab,
+  getPerformerHref,
+  isPlainLeftClick,
+} from '@/src/lib/routes';
 import {
   SYNC_INTERVAL_OPTIONS,
   formatSyncIntervalShort,
@@ -32,25 +52,37 @@ import {
 import type {
   MediaItem,
   Performer,
+  PerformerTimeline,
+  SyncMode,
+  SyncRunOptions,
   TagSummary,
   TrackedSource,
   TrackedSourceCreatePayload,
   TrackedSourceUpdatePayload,
 } from '@/src/types/api';
 
-type PerformerTab = 'all' | 'images' | 'clips' | 'sources';
-
 interface PerformerDetailViewProps {
   performer: Performer;
+  timeline?: PerformerTimeline;
+  activeTab: PerformerTab;
+  onChangeTab: (tab: PerformerTab) => void;
   mediaItems: MediaItem[];
+  totalMediaCount?: number;
+  hasMoreMedia?: boolean;
+  isFetchingMoreMedia?: boolean;
+  onLoadMoreMedia?: () => void;
+  isLightboxOpen?: boolean;
   availableTags?: TagSummary[];
   isLoadingMedia: boolean;
   isBlurred: boolean;
+  unitSystem: UnitSystem;
   isScanning: boolean;
   isSyncing: boolean;
   isMovingSource: boolean;
   isBulkMovingSource: boolean;
   defaultSyncIntervalMinutes: number;
+  defaultSyncMode?: SyncMode;
+  defaultMaxItemsPerSync?: number;
   inspectorOpen: boolean;
   selectedMediaId: number | null;
   bulkSelectedIds: Set<number>;
@@ -59,8 +91,8 @@ interface PerformerDetailViewProps {
   onBack: () => void;
   onEditPerformer: (performer: Performer) => void;
   onScanFolder: (performerName: string) => void;
-  onSyncPerformer: (performerId: number) => Promise<void>;
-  onSyncSource: (sourceId: number) => Promise<void>;
+  onSyncPerformer: (performerId: number, options?: SyncRunOptions) => Promise<void>;
+  onSyncSource: (sourceId: number, options?: SyncRunOptions) => Promise<void>;
   onOpenJobs: () => void;
   onSelectMedia: (item: MediaItem) => void;
   onToggleBulkSelect: (item: MediaItem, shiftKey: boolean, visibleList: MediaItem[]) => void;
@@ -75,6 +107,7 @@ interface PerformerDetailViewProps {
   onMoveSourceFolder: (mediaId: number, sourceFolder: string) => Promise<void>;
   onBulkMoveSourceFolder: (sourceFolder: string) => Promise<void>;
   onFilterByTagInGallery: (tag: string) => void;
+  onFilterInGallery?: (query: string, performerId?: number | null) => void;
   onAddSource: (
     performerId: number,
     payload: TrackedSourceCreatePayload
@@ -89,15 +122,26 @@ interface PerformerDetailViewProps {
 
 export function PerformerDetailView({
   performer,
+  timeline,
+  activeTab,
+  onChangeTab,
   mediaItems,
+  totalMediaCount,
+  hasMoreMedia = false,
+  isFetchingMoreMedia = false,
+  onLoadMoreMedia,
+  isLightboxOpen = false,
   availableTags = [],
   isLoadingMedia,
   isBlurred,
+  unitSystem,
   isScanning,
   isSyncing,
   isMovingSource,
   isBulkMovingSource,
   defaultSyncIntervalMinutes,
+  defaultSyncMode = 'unlimited',
+  defaultMaxItemsPerSync = 0,
   inspectorOpen,
   selectedMediaId,
   bulkSelectedIds,
@@ -122,17 +166,35 @@ export function PerformerDetailView({
   onMoveSourceFolder,
   onBulkMoveSourceFolder,
   onFilterByTagInGallery,
+  onFilterInGallery,
   onAddSource,
   onUpdateSource,
   onDeleteSource,
 }: PerformerDetailViewProps) {
-  const [activeTab, setActiveTab] = useState<PerformerTab>('all');
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [syncingSourceId, setSyncingSourceId] = useState<number | null>(null);
+  const [sourceModeChoice, setSourceModeChoice] = useState<SyncModeChoice>('default');
+  const [sourceCountPreset, setSourceCountPreset] = useState<string>('30');
+  const [customSourceCount, setCustomSourceCount] = useState<string>('30');
 
   // Add / Edit Tracked Source Modal state
   const [sourceModalOpen, setSourceModalOpen] = useState(false);
   const [editingSource, setEditingSource] = useState<TrackedSource | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+
+  const profileAutoScroll = useAutoScroll(scrollContainerRef, {
+    suspended: activeTab === 'sources' || isLightboxOpen || sourceModalOpen,
+    hasMore: hasMoreMedia,
+    isFetchingMore: isFetchingMoreMedia,
+    onReachNearBottom: onLoadMoreMedia,
+    resetKey: `${performer.id}-${activeTab}`,
+  });
+
+  useEffect(() => {
+    if (activeTab === 'sources' && profileAutoScroll.isOpen) {
+      profileAutoScroll.stop();
+    }
+  }, [activeTab, profileAutoScroll]);
 
   const images = useMemo(
     () => mediaItems.filter((m) => m.media_type === 'image'),
@@ -167,20 +229,21 @@ export function PerformerDetailView({
   const rawMeta = performer.metadata_json ?? {};
   const careerStats = PROFILE_CAREER_FIELDS.map((f) => ({
     key: f.key,
-    label: f.label,
-    value: rawMeta[f.key],
-  })).filter((entry) => entry.value !== null && entry.value !== undefined && String(entry.value).trim() !== '');
+    label: getStatDisplayLabel(f.key),
+    value: formatPerformerStatValue(f.key, rawMeta[f.key], unitSystem),
+  })).filter((entry) => entry.value !== '');
 
   const physicalStats = PHYSICAL_STATS_FIELDS.map((f) => ({
     key: f.key,
-    label: f.label,
-    value: rawMeta[f.key],
-  })).filter((entry) => entry.value !== null && entry.value !== undefined && String(entry.value).trim() !== '');
+    label: getStatDisplayLabel(f.key),
+    value: formatPerformerStatValue(f.key, rawMeta[f.key], unitSystem),
+  })).filter((entry) => entry.value !== '');
 
   const extraStats = Object.entries(rawMeta)
     .filter(
       ([key, val]) =>
         !KNOWN_STAT_KEYS.has(key) &&
+        !HIDDEN_STAT_KEYS.has(key) &&
         val !== null &&
         val !== undefined &&
         String(val).trim() !== ''
@@ -188,8 +251,15 @@ export function PerformerDetailView({
     .map(([key, value]) => ({
       key,
       label: getStatDisplayLabel(key),
-      value,
-    }));
+      value: formatPerformerStatValue(key, value, unitSystem),
+    }))
+    .filter((entry) => entry.value !== '');
+
+  const selectedRunOptions = resolveSyncRunOptions(
+    sourceModeChoice,
+    sourceCountPreset,
+    customSourceCount
+  );
 
   const handleSyncNow = async () => {
     const activeCount = performer.tracked_sources.filter((s) => s.is_active).length;
@@ -198,12 +268,16 @@ export function PerformerDetailView({
       return;
     }
     setSyncNotice(null);
+    const options = selectedRunOptions;
     try {
-      await onSyncPerformer(performer.id);
+      await onSyncPerformer(performer.id, options);
+      const modeNote = options
+        ? ` (${formatSyncModeLabel(options.syncMode, options.maxItems)} per source)`
+        : '';
       setSyncNotice(
         `Queued ${activeCount} active ${
           activeCount === 1 ? 'source' : 'sources'
-        } in gallery-dl worker queue.`
+        }${modeNote} in gallery-dl worker queue.`
       );
     } catch (err) {
       setSyncNotice(
@@ -212,15 +286,22 @@ export function PerformerDetailView({
     }
   };
 
-  const handleSyncSingleSource = async (src: TrackedSource) => {
+  const handleSyncSingleSource = async (
+    src: TrackedSource,
+    explicitOptions?: SyncRunOptions
+  ) => {
     setSyncingSourceId(src.id);
     setSyncNotice(null);
+    const options = explicitOptions !== undefined ? explicitOptions : selectedRunOptions;
     try {
-      await onSyncSource(src.id);
+      await onSyncSource(src.id, options);
+      const modeNote = options
+        ? ` — ${formatSyncModeLabel(options.syncMode, options.maxItems)}`
+        : '';
       setSyncNotice(
         `Queued sync for ${getSourceDisplayLabel(src.platform, src.url)}${
           src.handle ? ` (${src.handle})` : ''
-        }.`
+        }${modeNote}.`
       );
     } catch (err) {
       setSyncNotice(
@@ -256,14 +337,18 @@ export function PerformerDetailView({
               <Menu className="h-4 w-4" />
             </button>
 
-            <button
-              type="button"
-              onClick={onBack}
+            <a
+              href="/performers"
+              onClick={(e) => {
+                if (!isPlainLeftClick(e)) return;
+                e.preventDefault();
+                onBack();
+              }}
               className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100 transition-colors whitespace-nowrap shrink-0"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               <span>Performers</span>
-            </button>
+            </a>
 
             <span aria-hidden="true" className="text-zinc-700">
               /
@@ -330,7 +415,21 @@ export function PerformerDetailView({
         </header>
 
         {/* Scrollable Content */}
-        <div className="flex-1 overflow-y-auto">
+        <div
+          ref={scrollContainerRef}
+          onScroll={(e) => {
+            if (activeTab === 'sources') return;
+            const el = e.currentTarget;
+            if (
+              hasMoreMedia &&
+              !isFetchingMoreMedia &&
+              el.scrollHeight - el.scrollTop - el.clientHeight < 800
+            ) {
+              onLoadMoreMedia?.();
+            }
+          }}
+          className="flex-1 overflow-y-auto"
+        >
           {/* Stash-Style Banner & Profile Header */}
           <section className="relative overflow-hidden border-b border-zinc-800/80 bg-zinc-950">
             {avatarSrc && (
@@ -529,6 +628,86 @@ export function PerformerDetailView({
                       )}
                     </div>
                   )}
+
+                  {/* Archive Timeline Summary (Verified Dates & Year Breakdown) */}
+                  {timeline && timeline.verified_count > 0 && (
+                    <div className="rounded-lg border border-zinc-800/80 bg-zinc-900/50 px-3.5 py-2.5 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center gap-1.5 font-medium text-zinc-200">
+                            <CalendarCheck2 className="h-3.5 w-3.5 text-emerald-400" />
+                            <span>Archive Timeline</span>
+                          </span>
+                          {timeline.earliest_posted_at && timeline.latest_posted_at && (
+                            <>
+                              <span aria-hidden="true" className="text-zinc-700">
+                                ·
+                              </span>
+                              <span className="font-mono text-[11px] tabular-nums text-zinc-300">
+                                {formatPostedDateShort(timeline.earliest_posted_at)}
+                                {formatPostedDateShort(timeline.earliest_posted_at) !==
+                                  formatPostedDateShort(timeline.latest_posted_at) &&
+                                  ` – ${formatPostedDateShort(timeline.latest_posted_at)}`}
+                              </span>
+                            </>
+                          )}
+                          <span aria-hidden="true" className="text-zinc-700">
+                            ·
+                          </span>
+                          <span className="font-mono text-[11px] tabular-nums text-zinc-500">
+                            {timeline.verified_count === timeline.total_items
+                              ? `${timeline.verified_count} verified`
+                              : `${timeline.verified_count} of ${timeline.total_items} dated`}
+                          </span>
+                        </div>
+
+                        {timeline.min_age_at_posting != null &&
+                          timeline.max_age_at_posting != null && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const ageVal =
+                                  timeline.min_age_at_posting ===
+                                  timeline.max_age_at_posting
+                                    ? String(timeline.min_age_at_posting)
+                                    : `${timeline.min_age_at_posting}-${timeline.max_age_at_posting}`;
+                                onFilterInGallery?.(`age:${ageVal}`, performer.id);
+                              }}
+                              title="Filter gallery by this performer's archived age span"
+                              className="font-mono text-[11px] tabular-nums text-zinc-400 hover:text-rose-300 transition-colors"
+                            >
+                              {timeline.birthdate_precision === 'year' ? '~' : ''}
+                              {timeline.min_age_at_posting ===
+                              timeline.max_age_at_posting
+                                ? `Age ${timeline.min_age_at_posting}`
+                                : `Ages ${timeline.min_age_at_posting}–${timeline.max_age_at_posting}`}
+                            </button>
+                          )}
+                      </div>
+
+                      {timeline.years.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {timeline.years.map((entry) => (
+                            <button
+                              key={entry.year}
+                              type="button"
+                              onClick={() =>
+                                onFilterInGallery?.(
+                                  `year:${entry.year}`,
+                                  performer.id
+                                )
+                              }
+                              title={`View ${performer.name} posts from ${entry.year} in Gallery`}
+                              className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-950/80 px-2 py-0.5 font-mono text-[11px] tabular-nums text-zinc-300 hover:border-rose-500/50 hover:text-white transition-colors"
+                            >
+                              <span>{entry.year}</span>
+                              <span className="text-zinc-500">{entry.count}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -536,13 +715,17 @@ export function PerformerDetailView({
                 <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-zinc-800 bg-zinc-900/80 px-4 py-2.5 text-xs text-zinc-300">
                   <span>{syncNotice}</span>
                   <div className="flex items-center gap-3 shrink-0">
-                    <button
-                      type="button"
-                      onClick={onOpenJobs}
+                    <a
+                      href="/jobs"
+                      onClick={(e) => {
+                        if (!isPlainLeftClick(e)) return;
+                        e.preventDefault();
+                        onOpenJobs();
+                      }}
                       className="font-medium text-rose-400 hover:text-rose-300 whitespace-nowrap"
                     >
                       View Live Logs
-                    </button>
+                    </a>
                     <button
                       type="button"
                       onClick={() => setSyncNotice(null)}
@@ -556,47 +739,82 @@ export function PerformerDetailView({
             </div>
 
             {/* Section Tabs */}
-            <div
-              role="tablist"
-              aria-label="Performer sections"
-              className="flex items-center gap-1 border-t border-zinc-800/70 px-6"
-            >
-              {(
-                [
-                  { id: 'all', label: 'All Media', count: mediaItems.length },
-                  { id: 'images', label: 'Images', count: images.length },
-                  { id: 'clips', label: 'Clips', count: clips.length },
-                  {
-                    id: 'sources',
-                    label: 'Sources',
-                    count: performer.tracked_sources.length,
-                  },
-                ] as const
-              ).map((tab) => {
-                const active = activeTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    role="tab"
-                    type="button"
-                    aria-selected={active}
-                    onClick={() => setActiveTab(tab.id)}
-                    className={`relative flex items-center gap-2 px-3.5 py-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                      active
-                        ? 'text-zinc-100'
-                        : 'text-zinc-500 hover:text-zinc-300'
-                    }`}
-                  >
-                    <span>{tab.label}</span>
-                    <span className="font-mono text-[11px] tabular-nums text-zinc-500">
-                      {tab.count}
-                    </span>
-                    {active && (
-                      <span className="absolute inset-x-0 bottom-0 h-0.5 bg-rose-500" />
-                    )}
-                  </button>
-                );
-              })}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/70 px-6">
+              <div
+                role="tablist"
+                aria-label="Performer sections"
+                className="flex items-center gap-1"
+              >
+                {(
+                  [
+                    { id: 'all', label: 'All Media', count: totalMediaCount ?? mediaItems.length },
+                    { id: 'images', label: 'Images', count: images.length },
+                    { id: 'clips', label: 'Clips', count: clips.length },
+                    {
+                      id: 'sources',
+                      label: 'Sources',
+                      count: performer.tracked_sources.length,
+                    },
+                  ] as const
+                ).map((tab) => {
+                  const active = activeTab === tab.id;
+                  return (
+                    <a
+                      key={tab.id}
+                      role="tab"
+                      href={getPerformerHref(performer.id, tab.id)}
+                      aria-selected={active}
+                      onClick={(e) => {
+                        if (!isPlainLeftClick(e)) return;
+                        e.preventDefault();
+                        onChangeTab(tab.id);
+                      }}
+                      className={`relative flex items-center gap-2 px-3.5 py-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                        active
+                          ? 'text-zinc-100'
+                          : 'text-zinc-500 hover:text-zinc-300'
+                      }`}
+                    >
+                      <span>{tab.label}</span>
+                      <span className="font-mono text-[11px] tabular-nums text-zinc-500">
+                        {tab.count}
+                      </span>
+                      {active && (
+                        <span className="absolute inset-x-0 bottom-0 h-0.5 bg-rose-500" />
+                      )}
+                    </a>
+                  );
+                })}
+              </div>
+
+              {activeTab !== 'sources' && visibleMedia.length > 0 && (
+                <button
+                  type="button"
+                  onClick={profileAutoScroll.toggleOpen}
+                  aria-pressed={profileAutoScroll.isOpen}
+                  title={
+                    profileAutoScroll.isOpen
+                      ? 'Stop auto-scroll'
+                      : 'Auto-scroll through media'
+                  }
+                  className={`my-1.5 inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    profileAutoScroll.isPlaying
+                      ? 'border-rose-500/60 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
+                      : profileAutoScroll.isOpen
+                        ? 'border-zinc-700 bg-zinc-800 text-zinc-100 hover:bg-zinc-700'
+                        : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700 hover:text-white'
+                  }`}
+                >
+                  {profileAutoScroll.isPlaying ? (
+                    <Pause className="h-3.5 w-3.5 text-rose-400" />
+                  ) : (
+                    <ChevronsDown className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {profileAutoScroll.isPlaying ? 'Scrolling' : 'Auto Scroll'}
+                  </span>
+                </button>
+              )}
             </div>
           </section>
 
@@ -616,8 +834,33 @@ export function PerformerDetailView({
                 }
                 onOpenLightbox={onOpenLightbox}
                 onToggleFavorite={onToggleFavorite}
-                onClearFilters={() => setActiveTab('all')}
+                onClearFilters={() => onChangeTab('all')}
                 hasActiveFilters={activeTab !== 'all'}
+              />
+
+              {(hasMoreMedia || isFetchingMoreMedia) && (
+                <div className="flex justify-center pb-10 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => onLoadMoreMedia?.()}
+                    disabled={isFetchingMoreMedia}
+                    className="inline-flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-white disabled:opacity-60 transition-colors"
+                  >
+                    {isFetchingMoreMedia && (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    )}
+                    <span>
+                      {isFetchingMoreMedia
+                        ? 'Loading more media…'
+                        : `Load more (${mediaItems.length} of ${totalMediaCount ?? mediaItems.length})`}
+                    </span>
+                  </button>
+                </div>
+              )}
+
+              <AutoScrollDock
+                controller={profileAutoScroll}
+                liftForBulkToolbar={bulkSelectedIds.size > 0}
               />
 
               <BulkActionToolbar
@@ -646,14 +889,28 @@ export function PerformerDetailView({
                   </p>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={handleOpenAddSource}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 text-xs font-medium text-white hover:bg-rose-500 transition-colors whitespace-nowrap shrink-0"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>Add Source</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <SyncModeSelector
+                    modeChoice={sourceModeChoice}
+                    countPreset={sourceCountPreset}
+                    customCount={customSourceCount}
+                    defaultSyncMode={defaultSyncMode}
+                    defaultMaxItemsPerSync={defaultMaxItemsPerSync}
+                    onModeChange={setSourceModeChoice}
+                    onCountPresetChange={setSourceCountPreset}
+                    onCustomCountChange={setCustomSourceCount}
+                    ariaLabel="Sync mode for manual source syncs"
+                  />
+
+                  <button
+                    type="button"
+                    onClick={handleOpenAddSource}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 text-xs font-medium text-white hover:bg-rose-500 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Add Source</span>
+                  </button>
+                </div>
               </div>
 
               {/* Tracked Sources List */}
@@ -734,18 +991,48 @@ export function PerformerDetailView({
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {!src.last_synced_at && selectedRunOptions === undefined && (
+                            <button
+                              type="button"
+                              disabled={syncingSourceId === src.id || isSyncing}
+                              onClick={() =>
+                                void handleSyncSingleSource(src, {
+                                  syncMode: 'latest',
+                                  maxItems: 30,
+                                })
+                              }
+                              title="Run Latest 30 as a quick first-run test"
+                              className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-50 transition-colors whitespace-nowrap"
+                            >
+                              <span>Test 30</span>
+                            </button>
+                          )}
+
                           <button
                             type="button"
                             disabled={syncingSourceId === src.id || isSyncing}
                             onClick={() => void handleSyncSingleSource(src)}
-                            className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-200 hover:bg-rose-500/20 disabled:opacity-50 transition-colors"
+                            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium disabled:opacity-50 transition-colors whitespace-nowrap ${
+                              selectedRunOptions?.syncMode === 'backfill'
+                                ? 'border-sky-500/40 bg-sky-500/10 text-sky-200 hover:bg-sky-500/20'
+                                : selectedRunOptions?.syncMode === 'latest'
+                                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20'
+                                  : 'border-rose-500/40 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20'
+                            }`}
                           >
                             {syncingSourceId === src.id ? (
                               <Loader2 className="h-3 w-3 animate-spin" />
                             ) : (
                               <RefreshCw className="h-3 w-3" />
                             )}
-                            <span>Sync Source</span>
+                            <span>
+                              {selectedRunOptions
+                                ? formatSyncModeLabel(
+                                    selectedRunOptions.syncMode,
+                                    selectedRunOptions.maxItems
+                                  )
+                                : 'Sync Source'}
+                            </span>
                           </button>
 
                           <button
@@ -854,7 +1141,8 @@ export function PerformerDetailView({
             onAddTag={onAddTag}
             onRemoveTag={onRemoveTag}
             onFilterByTag={onFilterByTagInGallery}
-            onSelectPerformer={() => setActiveTab('all')}
+            onFilterByQuery={onFilterInGallery}
+            onSelectPerformer={() => onChangeTab('all')}
             onMoveSourceFolder={onMoveSourceFolder}
           />
         </div>

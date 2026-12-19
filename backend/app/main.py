@@ -111,6 +111,7 @@ async def health_check(db: AsyncSession = Depends(get_db)) -> HealthResponse:
         version=settings.app_version,
         config_dir=str(settings.config_dir),
         media_dir=str(settings.media_dir),
+        downloads_dir=str(settings.downloads_dir),
         database_wal=str(journal_mode or "").lower() == "wal",
         global_phash_dedup=settings.global_phash_dedup,
         phash_threshold=settings.phash_threshold,

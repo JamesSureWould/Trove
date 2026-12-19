@@ -9,6 +9,11 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import {
+  getPerformerHref,
+  getSectionHref,
+  isPlainLeftClick,
+} from '@/src/lib/routes';
 import type { NavSection, Performer } from '@/src/types/api';
 
 interface SidebarProps {
@@ -54,9 +59,11 @@ export function Sidebar({
     <aside className="flex h-full w-60 flex-col border-r border-zinc-800/80 bg-zinc-950 select-none">
       {/* Brand Header */}
       <div className="flex h-14 items-center justify-between border-b border-zinc-800/80 px-5">
-        <button
-          type="button"
-          onClick={() => {
+        <a
+          href="/"
+          onClick={(e) => {
+            if (!isPlainLeftClick(e)) return;
+            e.preventDefault();
             onSelectSection('gallery');
             onSelectPerformer(null);
             onCloseMobile();
@@ -64,7 +71,7 @@ export function Sidebar({
           className="text-left text-lg font-bold tracking-tight text-zinc-100 hover:text-white transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 rounded"
         >
           Trove
-        </button>
+        </a>
         <button
           type="button"
           onClick={onCloseMobile}
@@ -81,10 +88,12 @@ export function Sidebar({
           const isActive =
             activeSection === id && (id !== 'gallery' || selectedPerformerId === null);
           return (
-            <button
+            <a
               key={id}
-              type="button"
-              onClick={() => {
+              href={getSectionHref(id)}
+              onClick={(e) => {
+                if (!isPlainLeftClick(e)) return;
+                e.preventDefault();
                 onSelectSection(id);
                 if (id === 'gallery') onSelectPerformer(null);
                 onCloseMobile();
@@ -111,7 +120,7 @@ export function Sidebar({
                   {nearDuplicatesCount}
                 </span>
               )}
-            </button>
+            </a>
           );
         })}
       </nav>
@@ -133,9 +142,11 @@ export function Sidebar({
               const isSelected = selectedPerformerId === performer.id;
               return (
                 <li key={performer.id}>
-                  <button
-                    type="button"
-                    onClick={() => {
+                  <a
+                    href={getPerformerHref(performer.id)}
+                    onClick={(e) => {
+                      if (!isPlainLeftClick(e)) return;
+                      e.preventDefault();
                       onSelectPerformer(performer.id);
                       onCloseMobile();
                     }}
@@ -149,7 +160,7 @@ export function Sidebar({
                     <span className="font-mono text-xs tabular-nums text-zinc-500 shrink-0">
                       {performer.media_count}
                     </span>
-                  </button>
+                  </a>
                 </li>
               );
             })}

@@ -14,6 +14,11 @@ import {
 } from 'lucide-react';
 import { isSafeHttpUrl } from '@/src/lib/format';
 import { getSourceDisplayLabel } from '@/src/lib/performerStats';
+import {
+  getGalleryHref,
+  getPerformerHref,
+  isPlainLeftClick,
+} from '@/src/lib/routes';
 import type { Performer, ScanStatusResponse } from '@/src/types/api';
 
 interface PerformersViewProps {
@@ -181,9 +186,13 @@ export function PerformersView({
                   className="flex flex-col justify-between rounded-xl border border-zinc-800/80 bg-zinc-900/50 p-5 transition-colors hover:border-zinc-700/90"
                 >
                   <div className="flex items-start gap-4">
-                    <button
-                      type="button"
-                      onClick={() => onOpenProfile(performer.id)}
+                    <a
+                      href={getPerformerHref(performer.id)}
+                      onClick={(e) => {
+                        if (!isPlainLeftClick(e)) return;
+                        e.preventDefault();
+                        onOpenProfile(performer.id);
+                      }}
                       className="relative h-20 w-20 shrink-0 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
                     >
                       {avatarSrc ? (
@@ -200,16 +209,20 @@ export function PerformersView({
                           <User className="h-7 w-7" />
                         </div>
                       )}
-                    </button>
+                    </a>
 
                     <div className="min-w-0 flex-1">
-                      <button
-                        type="button"
-                        onClick={() => onOpenProfile(performer.id)}
+                      <a
+                        href={getPerformerHref(performer.id)}
+                        onClick={(e) => {
+                          if (!isPlainLeftClick(e)) return;
+                          e.preventDefault();
+                          onOpenProfile(performer.id);
+                        }}
                         className="block truncate text-left text-base font-semibold text-zinc-100 hover:text-rose-400 transition-colors"
                       >
                         {performer.name}
-                      </button>
+                      </a>
 
                       <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-zinc-400">
                         <span className="font-mono tabular-nums">
@@ -252,21 +265,29 @@ export function PerformersView({
 
                   <div className="mt-4 flex items-center justify-between gap-2 border-t border-zinc-800/70 pt-3.5">
                     <div className="flex items-center gap-3">
-                      <button
-                        type="button"
-                        onClick={() => onOpenProfile(performer.id)}
+                      <a
+                        href={getPerformerHref(performer.id)}
+                        onClick={(e) => {
+                          if (!isPlainLeftClick(e)) return;
+                          e.preventDefault();
+                          onOpenProfile(performer.id);
+                        }}
                         className="text-xs font-medium text-zinc-200 hover:text-rose-400 transition-colors"
                       >
                         Open Profile
-                      </button>
+                      </a>
 
-                      <button
-                        type="button"
-                        onClick={() => onOpenGallery(performer.id)}
+                      <a
+                        href={getGalleryHref({ performerId: performer.id })}
+                        onClick={(e) => {
+                          if (!isPlainLeftClick(e)) return;
+                          e.preventDefault();
+                          onOpenGallery(performer.id);
+                        }}
                         className="text-xs text-zinc-400 hover:text-zinc-200 transition-colors"
                       >
                         Gallery
-                      </button>
+                      </a>
 
                       {performer.tracked_sources.some((s) => s.is_active) && (
                         <button

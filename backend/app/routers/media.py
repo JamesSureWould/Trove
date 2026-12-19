@@ -15,7 +15,7 @@ from sqlalchemy.orm import selectinload
 
 from app.config import get_settings
 from app.database import get_db
-from app.models import MediaItem, MediaTag, Tag
+from app.models import MediaItem, MediaTag, Performer, Tag
 from app.schemas import (
     BulkMediaMoveSourceRequest,
     BulkMediaMoveSourceResponse,
@@ -33,7 +33,8 @@ from app.services.ingest import (
     folder_to_primary_platform,
     sanitize_fs_name,
 )
-from app.services.search_parser import apply_search_query
+from app.services.search_parser import apply_search_query, query_uses_age_filter
+from app.services.verified_dates import BirthdateParts, parse_birthdate_parts
 
 router = APIRouter(prefix="/api", tags=["media"])
 
@@ -51,11 +52,23 @@ def _serialize_media(item: MediaItem) -> MediaItemRead:
         f"/thumbs/{_encode_rel_path(item.thumb_path)}" if item.thumb_path else media_url
     )
 
+    raw_birth = (
+        (item.performer.metadata_json or {}).get("birthdate")
+        if item.performer
+        else None
+    )
+    performer_birthdate = (
+        str(raw_birth).strip()
+        if raw_birth is not None and str(raw_birth).strip()
+        else None
+    )
+
     return MediaItemRead(
         id=item.id,
         performer_id=item.performer_id,
         performer_name=item.performer.name if item.performer else None,
         performer_slug=item.performer.slug if item.performer else None,
+        performer_birthdate=performer_birthdate,
         file_path=item.file_path,
         thumb_path=item.thumb_path,
         media_url=media_url,
@@ -69,6 +82,7 @@ def _serialize_media(item: MediaItem) -> MediaItemRead:
         sha256=item.sha256,
         phash=item.phash,
         original_posted_at=item.original_posted_at,
+        posted_date_source=item.posted_date_source,  # type: ignore[arg-type]
         rating=item.rating,
         is_favorite=item.is_favorite,
         is_trashed=item.is_trashed,
@@ -97,6 +111,18 @@ async def list_media(
     base_stmt = select(MediaItem)
     count_stmt = select(func.count(MediaItem.id))
 
+    performer_birthdates = None
+    if q and q.strip() and query_uses_age_filter(q):
+        perf_rows = (
+            await db.execute(select(Performer.id, Performer.metadata_json))
+        ).all()
+        performer_birthdates = {}
+        for pid, meta_json in perf_rows:
+            if isinstance(meta_json, dict) and meta_json.get("birthdate"):
+                parts = parse_birthdate_parts(meta_json.get("birthdate"))
+                if parts is not None:
+                    performer_birthdates[pid] = parts
+
     def apply_filters(stmt):
         if not include_trashed:
             stmt = stmt.where(MediaItem.is_trashed.is_(False))
@@ -113,7 +139,9 @@ async def list_media(
         if min_rating is not None:
             stmt = stmt.where(MediaItem.rating >= min_rating)
         if q and q.strip():
-            stmt = apply_search_query(stmt, q.strip())
+            stmt = apply_search_query(
+                stmt, q.strip(), performer_birthdates=performer_birthdates
+            )
         return stmt
 
     base_stmt = apply_filters(base_stmt)

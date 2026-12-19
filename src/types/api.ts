@@ -2,7 +2,14 @@ export type PlatformType = 'instagram' | 'tiktok' | 'twitter' | 'reddit' | 'othe
 export type MediaType = 'image' | 'video';
 export type SortOrder = 'newest' | 'oldest' | 'rating' | 'posted';
 export type ScrapeJobStatus = 'queued' | 'running' | 'completed' | 'failed';
+export type SyncMode = 'latest' | 'backfill' | 'unlimited';
+export type PostedDateSource = 'sidecar' | 'platform_id' | 'exif';
 export type NavSection = 'gallery' | 'performers' | 'duplicates' | 'jobs' | 'settings';
+
+export interface SyncRunOptions {
+  syncMode?: SyncMode | null;
+  maxItems?: number | null;
+}
 
 export interface TrackedSource {
   id: number;
@@ -61,6 +68,23 @@ export interface PerformerListResponse {
   page_size: number;
 }
 
+export interface PerformerTimelineYearCount {
+  year: number;
+  count: number;
+}
+
+export interface PerformerTimeline {
+  performer_id: number;
+  total_items: number;
+  verified_count: number;
+  earliest_posted_at: string | null;
+  latest_posted_at: string | null;
+  min_age_at_posting: number | null;
+  max_age_at_posting: number | null;
+  birthdate_precision: 'day' | 'month' | 'year' | null;
+  years: PerformerTimelineYearCount[];
+}
+
 export interface MediaProvenance {
   id: number;
   media_item_id: number;
@@ -79,6 +103,7 @@ export interface MediaItem {
   performer_id: number;
   performer_name: string | null;
   performer_slug: string | null;
+  performer_birthdate?: string | null;
   file_path: string;
   thumb_path: string | null;
   media_url: string;
@@ -92,6 +117,7 @@ export interface MediaItem {
   sha256: string;
   phash: string | null;
   original_posted_at: string | null;
+  posted_date_source?: PostedDateSource | null;
   rating: number;
   is_favorite: boolean;
   is_trashed: boolean;
@@ -146,6 +172,7 @@ export interface HealthResponse {
   version: string;
   config_dir: string;
   media_dir: string;
+  downloads_dir?: string;
   database_wal: boolean;
   global_phash_dedup: boolean;
   phash_threshold: number;
@@ -242,6 +269,7 @@ export interface RuntimeSettings {
   sleep_request_max: number;
   sleep_between_jobs_sec: number;
   max_concurrent_jobs: number;
+  default_sync_mode: SyncMode;
   max_items_per_sync: number;
   auto_sync_enabled: boolean;
   auto_sync_interval_minutes: number;
@@ -256,6 +284,7 @@ export interface RuntimeSettingsUpdatePayload {
   sleep_request_max?: number;
   sleep_between_jobs_sec?: number;
   max_concurrent_jobs?: number;
+  default_sync_mode?: SyncMode;
   max_items_per_sync?: number;
   auto_sync_enabled?: boolean;
   auto_sync_interval_minutes?: number;
@@ -276,6 +305,39 @@ export interface CookieFileInfo {
   updated_at: string | null;
 }
 
+export type JobPhase =
+  | 'queued'
+  | 'starting'
+  | 'downloading'
+  | 'ingesting'
+  | 'completed'
+  | 'failed';
+
+export type JobTotalSource =
+  | 'exact'
+  | 'profile_estimate'
+  | 'sync_limit'
+  | 'backfill_target'
+  | 'ingest';
+
+export interface JobProgress {
+  phase: JobPhase;
+  sync_mode?: SyncMode | null;
+  items_processed: number;
+  items_total: number | null;
+  items_remaining: number | null;
+  total_source: JobTotalSource | null;
+  progress_percent: number | null;
+  rate_per_min: number | null;
+  eta_seconds: number | null;
+  elapsed_seconds: number | null;
+  bytes_downloaded: number;
+  archive_existing_count: number | null;
+  current_item: string | null;
+  queue_position: number | null;
+  queue_total: number | null;
+}
+
 export interface ScrapeJob {
   id: number;
   performer_id: number;
@@ -287,11 +349,14 @@ export interface ScrapeJob {
   status: ScrapeJobStatus;
   items_downloaded: number;
   items_deduped: number;
+  sync_mode?: SyncMode | null;
+  max_items?: number | null;
   log_output: string;
   staging_path: string | null;
   diagnostic_code: JobDiagnosticCode | null;
   diagnostic_hint: string | null;
   progress_message: string | null;
+  progress?: JobProgress | null;
   started_at: string | null;
   finished_at: string | null;
   created_at: string;
@@ -319,6 +384,14 @@ export interface JobLogEvent {
   line: string;
   items_downloaded: number;
   items_deduped: number;
+  progress?: JobProgress | null;
+}
+
+export interface JobProgressEvent {
+  id: number;
+  items_downloaded: number;
+  items_deduped: number;
+  progress: JobProgress;
 }
 
 export interface NearDuplicatePair {

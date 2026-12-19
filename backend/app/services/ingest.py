@@ -35,6 +35,12 @@ from app.services.scanner import (
     _process_video,
 )
 from app.services.settings_service import get_runtime_settings
+from app.services.verified_dates import (
+    decode_platform_id_timestamp,
+    extract_date_from_sidecar,
+    resolve_verified_posted_date,
+    should_upgrade_posted_date,
+)
 
 # Priority 1 = Primary sources, Priority 2 = Aggregators
 PRIMARY_PLATFORMS: frozenset[str] = frozenset(
@@ -81,6 +87,7 @@ class SidecarMetadata:
     post_title: Optional[str] = None
     post_caption: Optional[str] = None
     posted_at: Optional[datetime] = None
+    posted_date_source: Optional[str] = None
     subreddit: Optional[str] = None
     hashtags: List[str] = field(default_factory=list)
 
@@ -358,19 +365,18 @@ def parse_gallery_dl_sidecar(
     )
     post_id = str(raw_post_id).strip()[:256] if raw_post_id is not None and str(raw_post_id).strip() else None
 
-    posted_at = None
-    for ts_key in (
-        "post_date",
-        "date",
-        "created_at",
-        "created_utc",
-        "taken_at",
-        "create_time",
-        "timestamp",
-    ):
-        posted_at = parse_timestamp(raw_data.get(ts_key))
-        if posted_at is not None:
-            break
+    posted_at: Optional[datetime] = extract_date_from_sidecar(raw_data)
+    posted_date_source: Optional[str] = "sidecar" if posted_at is not None else None
+    if posted_at is None:
+        id_dt = decode_platform_id_timestamp(
+            platform,
+            post_id=post_id,
+            sidecar=raw_data,
+            filename=media_file.name,
+        )
+        if id_dt is not None:
+            posted_at = id_dt
+            posted_date_source = "platform_id"
 
     raw_sub = raw_data.get("subreddit") or raw_data.get("subreddit_name_prefixed")
     subreddit: Optional[str] = None
@@ -405,6 +411,7 @@ def parse_gallery_dl_sidecar(
             post_title=post_title,
             post_caption=post_caption,
             posted_at=posted_at,
+            posted_date_source=posted_date_source,
             subreddit=subreddit,
             hashtags=hashtags,
         ),
@@ -582,8 +589,17 @@ async def _merge_provenance_and_tags(
             merged_prov = True
 
     if meta.posted_at is not None:
-        if item.original_posted_at is None or meta.posted_at < item.original_posted_at:
+        incoming_src = meta.posted_date_source or "sidecar"
+        if should_upgrade_posted_date(
+            item.original_posted_at,
+            item.posted_date_source,
+            meta.posted_at,
+            incoming_src,
+        ):
             item.original_posted_at = meta.posted_at
+            item.posted_date_source = incoming_src
+        elif item.posted_date_source is None and item.original_posted_at is not None:
+            item.posted_date_source = incoming_src
 
     existing_tag_names = {t.name for t in item.tags}
     for tag_name in build_auto_tags(meta):
@@ -678,9 +694,10 @@ async def ingest_staging_job(
     fallback_url: Optional[str] = None,
     source_override: Optional[str] = None,
     on_log: Optional[Callable[[str], None]] = None,
+    on_progress: Optional[Callable[[int, int, str], None]] = None,
 ) -> IngestSummary:
     """
-    Ingest all staged media files in /config/staging/<job_id>:
+    Ingest all staged media files in /downloads/<job_id>:
     - Parse gallery-dl .json sidecars
     - Deduplicate via Tier 1 (SHA-256) and Tier 2 (image pHash / 3-keyframe video pHash)
     - Enforce Primary vs. Aggregator winner rules & higher-resolution upgrades
@@ -714,7 +731,10 @@ async def ingest_staging_job(
         shutil.rmtree(job_staging_dir, ignore_errors=True)
         return summary
 
-    log(f"Starting ingest & two-tier deduplication for {len(staged_files)} staged file(s)…")
+    total_staged = len(staged_files)
+    log(f"Starting ingest & two-tier deduplication for {total_staged} staged file(s)…")
+    if on_progress is not None:
+        on_progress(0, total_staged, staged_files[0].name)
 
     async with AsyncSessionLocal() as db:
         performer = await db.get(Performer, performer_id)
@@ -726,7 +746,9 @@ async def ingest_staging_job(
         global_dedup = runtime.global_phash_dedup
         phash_threshold = runtime.phash_threshold
 
-        for staged_file in staged_files:
+        for idx, staged_file in enumerate(staged_files, start=1):
+            if on_progress is not None:
+                on_progress(idx - 1, total_staged, staged_file.name)
             try:
                 meta, sidecar_path = await asyncio.to_thread(
                     parse_gallery_dl_sidecar,
@@ -755,6 +777,18 @@ async def ingest_staging_job(
                         _process_image_sync, staged_file, thumb_dest
                     )
                     duration_sec = None
+
+                # Fallback to embedded camera EXIF / video container creation_time if sidecar/ID had no date
+                if meta.posted_at is None:
+                    exif_dt, exif_src = await resolve_verified_posted_date(
+                        staged_file,
+                        platform=meta.platform,
+                        post_id=meta.post_id,
+                        is_video=is_video,
+                    )
+                    if exif_dt is not None:
+                        meta.posted_at = exif_dt
+                        meta.posted_date_source = exif_src
 
                 # Tier 1: Exact SHA-256 match
                 matched_item = await _find_tier1_exact_match(
@@ -880,6 +914,7 @@ async def ingest_staging_job(
                     sha256=sha256,
                     phash=phash_val,
                     original_posted_at=meta.posted_at,
+                    posted_date_source=meta.posted_date_source,
                 )
                 db.add(new_item)
                 await db.flush()
@@ -909,6 +944,9 @@ async def ingest_staging_job(
                 err_msg = f"Failed to ingest {staged_file.name}: {exc}"
                 summary.errors.append(err_msg)
                 log(f"Error: {err_msg}")
+            finally:
+                if on_progress is not None:
+                    on_progress(idx, total_staged, staged_file.name)
 
     # Clean up staging directory after ingest when no unhandled errors remain
     if not summary.errors:

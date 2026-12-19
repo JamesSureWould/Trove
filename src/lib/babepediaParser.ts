@@ -1,3 +1,10 @@
+import {
+  parseHeightCm,
+  parseWeightKg,
+  standardizeBirthdate,
+  standardizeMeasurements,
+  standardizeYearsActive,
+} from '@/src/lib/performerStats';
 import type {
   BabepediaPreviewResponse,
   BabepediaSocialLink,
@@ -46,8 +53,6 @@ const STAT_LABEL_MAP: Record<string, string> = {
   'shoe size': 'shoe_size',
   'astrological sign': 'astrological_sign',
   'zodiac sign': 'astrological_sign',
-  solo: 'performances',
-  performances: 'performances',
 };
 
 const IGNORED_STAT_KEYS = new Set([
@@ -60,10 +65,12 @@ const IGNORED_STAT_KEYS = new Set([
   'social media',
   'links',
   'follow',
+  'solo',
+  'performances',
 ]);
 
 const SECTION_HEADING_RE =
-  /^(personal|body|performances|extra|biography|physical|measurements|stats)\b/i;
+  /^(personal|body|extra|biography|physical|measurements|stats)\b/i;
 
 const PHOTO_SECTION_HEADING_RE =
   /\b(photos?|pictures?|gallery|galleries|uploaded\s+by\s+our\s+users|user\s+uploads?)\b/i;
@@ -89,10 +96,33 @@ function cleanStatValue(rawVal: string, canonicalKey: string): string {
   let val = cleanText(rawVal)
     .replace(/\b(show|hide)\s+conversions?\b/gi, '')
     .replace(/\s*\[?\s*edit\s*\]?\s*$/i, '')
+    .replace(/^[:\-–—\s]+/, '')
     .trim();
 
+  if (canonicalKey === 'birthdate') {
+    return standardizeBirthdate(val);
+  }
+  if (canonicalKey === 'age') {
+    const m = /\b(\d{2})\b/.exec(val);
+    return m ? m[1] : '';
+  }
+  if (canonicalKey === 'height') {
+    const cm = parseHeightCm(val);
+    return cm !== null ? String(cm) : '';
+  }
+  if (canonicalKey === 'weight') {
+    const kg = parseWeightKg(val);
+    return kg !== null ? String(kg) : '';
+  }
+  if (canonicalKey === 'measurements') {
+    return standardizeMeasurements(val);
+  }
+  if (canonicalKey === 'years_active') {
+    return standardizeYearsActive(val);
+  }
+
   if (canonicalKey === 'birthplace') {
-    val = val.replace(/\s*\(#\d+\)\s*$/i, '').trim();
+    val = val.replace(/\s*\(#\d+\)\s*/gi, ' ').replace(/\s+,/g, ',').trim();
   }
 
   if (canonicalKey === 'nationality') {

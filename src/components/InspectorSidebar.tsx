@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react';
 import {
+  CalendarCheck2,
   ChevronDown,
   ChevronUp,
   ExternalLink,
@@ -9,6 +10,7 @@ import {
   Loader2,
   Maximize2,
   Plus,
+  Sparkles,
   Star,
   Tag as TagIcon,
   Trash2,
@@ -22,10 +24,17 @@ import {
   isSafeHttpUrl,
 } from '@/src/lib/format';
 import {
+  computeAgeAtPosting,
+  formatPostedDateShort,
+  formatPostedDateSource,
+  getPostedYear,
+} from '@/src/lib/postedDate';
+import {
   MOVE_SOURCE_PRESETS,
   extractSourceFolder,
   sanitizeSourceFolderClient,
 } from '@/src/lib/sourceFolders';
+import { getPerformerHref, isPlainLeftClick } from '@/src/lib/routes';
 import type { MediaItem, MediaProvenance, PlatformType, TagSummary } from '@/src/types/api';
 
 interface InspectorSidebarProps {
@@ -41,6 +50,7 @@ interface InspectorSidebarProps {
   onAddTag: (mediaId: number, tag: string) => void;
   onRemoveTag: (mediaId: number, tag: string) => void;
   onFilterByTag: (tag: string) => void;
+  onFilterByQuery?: (query: string, performerId?: number | null) => void;
   onSelectPerformer: (performerId: number) => void;
   onMoveSourceFolder?: (mediaId: number, sourceFolder: string) => Promise<void>;
 }
@@ -77,6 +87,7 @@ export function InspectorSidebar({
   onAddTag,
   onRemoveTag,
   onFilterByTag,
+  onFilterByQuery,
   onSelectPerformer,
   onMoveSourceFolder,
 }: InspectorSidebarProps) {
@@ -89,6 +100,15 @@ export function InspectorSidebar({
   const [moveError, setMoveError] = useState<string | null>(null);
 
   const currentSourceFolder = item ? extractSourceFolder(item.file_path) : 'Gallery';
+  const verifiedPostedDate = item ? formatPostedDateShort(item.original_posted_at) : null;
+  const postedYear = item ? getPostedYear(item.original_posted_at) : null;
+  const ageAtPosting = useMemo(
+    () =>
+      item
+        ? computeAgeAtPosting(item.performer_birthdate, item.original_posted_at)
+        : null,
+    [item]
+  );
 
   useEffect(() => {
     setFolderPickerOpen(false);
@@ -222,13 +242,17 @@ export function InspectorSidebar({
             </div>
 
             <div className="mt-3 flex items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={() => onSelectPerformer(item.performer_id)}
+              <a
+                href={getPerformerHref(item.performer_id)}
+                onClick={(e) => {
+                  if (!isPlainLeftClick(e)) return;
+                  e.preventDefault();
+                  onSelectPerformer(item.performer_id);
+                }}
                 className="truncate text-sm font-semibold text-zinc-100 hover:text-rose-400 transition-colors"
               >
                 {item.performer_name ?? 'Unassigned'}
-              </button>
+              </a>
 
               <div className="flex items-center gap-1 shrink-0">
                 <button
@@ -280,6 +304,60 @@ export function InspectorSidebar({
                 })}
               </div>
             </div>
+
+            {/* Verified Posting Date & Performer Age-at-Posting (Inspector only) */}
+            {verifiedPostedDate && (
+              <div className="mt-3 rounded-lg border border-zinc-800/90 bg-zinc-900/70 px-3 py-2.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-1.5 font-medium text-zinc-100">
+                    <CalendarCheck2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                    {onFilterByQuery && postedYear ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onFilterByQuery(`year:${postedYear}`, item.performer_id)
+                        }
+                        title={`Filter ${item.performer_name ?? 'performer'} posts from ${postedYear}`}
+                        className="hover:text-rose-300 transition-colors text-left"
+                      >
+                        Posted {verifiedPostedDate}
+                      </button>
+                    ) : (
+                      <span>Posted {verifiedPostedDate}</span>
+                    )}
+                  </div>
+                  <span className="font-mono text-[10px] text-emerald-400/90 shrink-0">
+                    {formatPostedDateSource(
+                      item.posted_date_source,
+                      item.primary_platform
+                    )}
+                  </span>
+                </div>
+
+                {ageAtPosting && (
+                  <div className="flex items-start gap-1.5 text-[11px] leading-snug text-zinc-300">
+                    <Sparkles className="mt-0.5 h-3 w-3 text-rose-400 shrink-0" />
+                    {onFilterByQuery ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onFilterByQuery(
+                            `age:${ageAtPosting.filterValue}`,
+                            item.performer_id
+                          )
+                        }
+                        title={`Filter gallery for posts when ${item.performer_name ?? 'performer'} was ${ageAtPosting.shortLabel}`}
+                        className="text-left hover:text-rose-300 transition-colors"
+                      >
+                        {ageAtPosting.sentence(item.performer_name)}
+                      </button>
+                    ) : (
+                      <span>{ageAtPosting.sentence(item.performer_name)}</span>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Technical Metadata */}
@@ -315,9 +393,11 @@ export function InspectorSidebar({
                 </>
               )}
 
-              <dt className="text-zinc-500">Original Post</dt>
+              <dt className="text-zinc-500">Posted Date</dt>
               <dd className="text-right text-zinc-200">
-                {formatDate(item.original_posted_at)}
+                {verifiedPostedDate ?? (
+                  <span className="text-zinc-500">Not verified</span>
+                )}
               </dd>
 
               <dt className="text-zinc-500">SHA-256</dt>
@@ -602,7 +682,9 @@ export function InspectorSidebar({
 
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-zinc-500">
                         <span>
-                          Posted {formatDate(prov.posted_at ?? prov.discovered_at)}
+                          {prov.posted_at
+                            ? `Posted ${formatPostedDateShort(prov.posted_at) ?? formatDate(prov.posted_at)}`
+                            : `Archived ${formatDate(prov.discovered_at)}`}
                         </span>
                         {prov.post_id && (
                           <>

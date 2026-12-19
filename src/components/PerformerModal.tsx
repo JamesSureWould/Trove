@@ -1,8 +1,10 @@
 import { FormEvent, useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 import {
+  HIDDEN_STAT_KEYS,
   PHYSICAL_STATS_FIELDS,
   PROFILE_CAREER_FIELDS,
+  normalizeStatForStorage,
 } from '@/src/lib/performerStats';
 import type {
   Performer,
@@ -44,8 +46,8 @@ export function PerformerModal({
       setBio(editingPerformer.bio ?? '');
       const initialStats: Record<string, string> = {};
       for (const [k, v] of Object.entries(editingPerformer.metadata_json ?? {})) {
-        if (v !== null && v !== undefined) {
-          initialStats[k] = String(v);
+        if (!HIDDEN_STAT_KEYS.has(k) && v !== null && v !== undefined) {
+          initialStats[k] = normalizeStatForStorage(k, String(v));
         }
       }
       setStats(initialStats);
@@ -73,7 +75,8 @@ export function PerformerModal({
 
     const metadata_json: Record<string, string> = {};
     for (const [k, v] of Object.entries(stats)) {
-      const cleaned = v.trim();
+      if (HIDDEN_STAT_KEYS.has(k)) continue;
+      const cleaned = normalizeStatForStorage(k, v);
       if (cleaned) metadata_json[k] = cleaned;
     }
 
